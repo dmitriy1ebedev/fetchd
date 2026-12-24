@@ -1,0 +1,182 @@
+use crate::queue::{NewJob, Queue};
+use axum::{
+    Json, Router,
+    extract::{DefaultBodyLimit, Path, Request, State},
+    http::StatusCode,
+    middleware::{self, Next},
+    response::{IntoResponse, Response},
+    routing::get,
+};
+use serde::Deserialize;
+use serde_json::{Value, json};
+use sha2::{Digest, Sha256};
+use std::path::PathBuf;
+use subtle::ConstantTimeEq;
+#[derive(Clone)]
+pub struct Api {
+    pub database: PathBuf,
+    pub root: PathBuf,
+    pub token_hash: [u8; 32],
+}
+fn reply(code: StatusCode, value: Value) -> Response {
+    (code, Json(value)).into_response()
+}
+fn rejected() -> Response {
+    reply(StatusCode::CONFLICT, json!({"error":"rejected"}))
+}
+async fn auth(State(s): State<Api>, r: Request, n: Next) -> Response {
+    let valid = r
+        .headers()
+        .get("authorization")
+        .and_then(|v| v.to_str().ok())
+        .and_then(|v| v.strip_prefix("Bearer "))
+        .is_some_and(|v| {
+            let h: [u8; 32] = Sha256::digest(v.as_bytes()).into();
+            bool::from(h.ct_eq(&s.token_hash))
+        });
+    if !valid {
+        return reply(StatusCode::UNAUTHORIZED, json!({"error":"unauthorized"}));
+    }
+    n.run(r).await
+}
+async fn db<T: Send + 'static>(
+    s: Api,
+    f: impl FnOnce(&mut Queue) -> anyhow::Result<T> + Send + 'static,
+) -> anyhow::Result<T> {
+    tokio::task::spawn_blocking(move || f(&mut Queue::open(&s.database)?)).await?
+}
+pub fn load_api(database: PathBuf, root: PathBuf, token_file: PathBuf) -> anyhow::Result<Api> {
+    use anyhow::ensure;
+    use std::{
+        fs::OpenOptions,
+        io::Read,
+        os::unix::fs::{MetadataExt, OpenOptionsExt},
+    };
+    let file = OpenOptions::new()
+        .read(true)
+        .custom_flags((rustix::fs::OFlags::NOFOLLOW | rustix::fs::OFlags::NONBLOCK).bits() as i32)
+        .open(token_file)?;
+    let m = file.metadata()?;
+    ensure!(
+        m.is_file()
+            && m.nlink() == 1
+            && m.mode() & 0o077 == 0
+            && m.len() <= 128
+            && m.uid() == rustix::process::geteuid().as_raw(),
+        "unsafe token file"
+    );
+    let mut token = String::new();
+    file.take(129).read_to_string(&mut token)?;
+    let token = token.trim();
+    ensure!(
+        token.len() == 64 && token.bytes().all(|b| b.is_ascii_hexdigit()),
+        "invalid token"
+    );
+    let root = std::fs::canonicalize(root)?;
+    let m = std::fs::metadata(&root)?;
+    ensure!(
+        m.is_dir() && m.uid() == rustix::process::geteuid().as_raw() && m.mode() & 0o077 == 0,
+        "download root must be private and user-owned"
+    );
+    Ok(Api {
+        database,
+        root,
+        token_hash: Sha256::digest(token.as_bytes()).into(),
+    })
+}
+async fn show(State(s): State<Api>, Path(id): Path<String>) -> Response {
+    match db(s, move |q| Ok((q.get(&id)?,q.computed_digest(&id)?))).await {
+        Ok((Some(j),digest)) => Json(
+            json!({"computed_sha256":digest,"id":j.id,"state":j.state,"destination":j.destination,
+            "priority":j.priority,"expected_size":j.expected_size,"downloaded":j.downloaded,"attempts":j.attempts,"integrity":if j.sha256.is_some(){"expected_sha256"}else{"unverified_source"}}),
+        )
+        .into_response(),
+        Ok((None,_)) => reply(StatusCode::NOT_FOUND, json!({"error":"not found"})),
+        Err(_) => rejected(),
+    }
+}
+async fn health() -> Json<Value> {
+    Json(json!({"status":"ok","experimental":true}))
+}
+async fn list(State(s): State<Api>) -> Response {
+    match db(s,|q|q.list()).await{Ok(jobs)=>Json(jobs.into_iter().map(|j|json!({"id":j.id,"state":j.state,"destination":j.destination,"priority":j.priority,"expected_size":j.expected_size,"downloaded":j.downloaded,"attempts":j.attempts,"integrity":if j.sha256.is_some(){"expected_sha256"}else{"unverified_source"}})).collect::<Vec<_>>()).into_response(),Err(_)=>rejected()}
+}
+async fn add(State(s): State<Api>, Json(mut j): Json<NewJob>) -> Response {
+    let name = &j.destination;
+    let valid = !name.is_empty()
+        && name.len() < 200
+        && !name.starts_with('.')
+        && !name.ends_with(".part")
+        && !name.ends_with(".lock")
+        && !name.ends_with(".segments.json")
+        && !name.contains(".bad-")
+        && name
+            .bytes()
+            .all(|b| b.is_ascii_alphanumeric() || matches!(b, b'.' | b'-' | b'_'));
+    let local = allowed_source(
+        &j.url,
+        std::env::var("FETCHD_NETWORK_MODE").as_deref() == Ok("trusted-agent"),
+    );
+    let trusted = std::env::var("FETCHD_NETWORK_MODE").as_deref() == Ok("trusted-agent");
+    if !valid
+        || !local
+        || !j
+            .sha256
+            .as_ref()
+            .is_none_or(|v| v.len() == 64 && v.bytes().all(|b| b.is_ascii_hexdigit()))
+        || !j.expected_size.is_none_or(|v| v >= 0)
+        || (!trusted && (j.sha256.is_none() || j.expected_size.is_none()))
+    {
+        return reply(StatusCode::BAD_REQUEST, json!({"error":"invalid job"}));
+    }
+    let dest = s.root.join(name);
+    for p in [
+        &dest,
+        &s.root.join(format!("{name}.part")),
+        &s.root.join(format!("{name}.lock")),
+        &s.root.join(format!("{name}.segments.part")),
+        &s.root.join(format!("{name}.segments.json")),
+    ] {
+        match std::fs::symlink_metadata(p) {
+            Ok(m) if !m.is_file() => return rejected(),
+            Err(e) if e.kind() != std::io::ErrorKind::NotFound => return rejected(),
+            _ => {}
+        }
+    }
+    j.destination = dest.to_string_lossy().into_owned();
+    match db(s, move |q| q.add(&j)).await {
+        Ok(id) => reply(StatusCode::ACCEPTED, json!({"id":id})),
+        Err(_) => rejected(),
+    }
+}
+#[derive(Deserialize)]
+struct Control {
+    action: String,
+    priority: Option<i64>,
+}
+async fn control(State(s): State<Api>, Path(id): Path<String>, Json(c): Json<Control>) -> Response {
+    match db(s, move |q| q.control(&id, &c.action, c.priority)).await {
+        Ok(true) => Json(json!({"ok":true})).into_response(),
+        _ => rejected(),
+    }
+}
+pub fn router(s: Api) -> Router {
+    Router::new()
+        .route("/api/v1/health", get(health))
+        .route("/api/v1/jobs", get(list).post(add))
+        .route("/api/v1/jobs/{id}", get(show))
+        .route("/api/v1/jobs/{id}/control", axum::routing::post(control))
+        .layer(DefaultBodyLimit::max(16384))
+        .layer(middleware::from_fn_with_state(s.clone(), auth))
+        .with_state(s)
+}
+
+pub fn allowed_source(raw: &str, trusted_agent: bool) -> bool {
+    let Ok(u) = crate::source::Source::Http(raw.into()).resolve() else {
+        return false;
+    };
+    if trusted_agent {
+        return true;
+    }
+    u.scheme() == "http" && u.host_str() == Some("127.0.0.1") && u.port().is_some()
+}

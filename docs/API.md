@@ -1,0 +1,20 @@
+# fetchd REST API and CLI
+
+Status: implemented; experimental daemon.
+
+- Native Axum API integrated into the existing Tokio daemon.
+- Loopback binding 127.0.0.1:8765; bearer authentication with constant-time comparison.
+- Versioned JSON responses, bounded request bodies, structured errors.
+- GET /api/v1/health, GET /api/v1/jobs, GET /api/v1/jobs/{id}.
+- POST /api/v1/jobs with idempotency key and validated destination.
+- Explicit cancel, retry, pause, resume and priority transitions; unsupported transitions must fail safely.
+- CLI commands status, list, add, show, cancel, retry, pause, resume, priority.
+- No arbitrary filesystem access, token disclosure or unrestricted remote URL access.
+- Isolated integration tests before production installation.
+- Production publication fencing, shutdown bounds and retry policy remain acceptance gates.
+
+### Trusted-agent mode
+In explicit trusted-agent mode, expected_size and sha256 may be omitted.
+A completed download without an expected SHA256 is not source-authenticated.
+The transport computes a local digest; job detail exposes persisted computed_sha256. Unknown-size downloads use sequential
+transport. Interrupted downloads without an expected digest restart safely.
