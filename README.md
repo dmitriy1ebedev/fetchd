@@ -126,3 +126,13 @@ cargo test --locked --all-targets
 ## License
 
 [Apache License 2.0](LICENSE).
+
+## Daemon download engines (macOS)
+
+HTTP is the default. Optional WebKit and Chromium adapters use the same authenticated queue, cancellation and progress API. Install adapters under `$HOME/AI-Server/fetchd/adapters` or set `FETCHD_ADAPTER_DIR` for the daemon. Build WebKit with `swiftc -O -framework AppKit -framework WebKit adapters/webkit/main.swift -o fetchd-webkit`; install the executable in the adapter directory. Copy `adapters/browser` there, run `npm ci` and `npx playwright install chromium` inside that directory. Use `fetchctl add --engine webkit` or `--engine chromium` with the usual job arguments. Browser jobs require trusted-agent network mode; enable it only for trusted clients. Keep the API loopback-only and authenticated.
+
+HTTP checkpoints use 16 MiB blocks below 1 GiB and 64 MiB blocks otherwise; existing checkpoint layouts remain valid. `FETCHD_CHECKPOINT_MIB` accepts 16, 32, 64 or 128. Chromium and WebKit can hand off eligible non-ZIP downloads with known size and SHA-256 to Rust after a range probe. Browser transfers themselves restart rather than resume after interruption. Cancellation removes owned partials; old anonymous staging directories and orphan browser processes after a hard crash are not guaranteed to be reclaimed.
+
+The macOS upgrade script verifies staged binaries, stops the launch agent, replaces binaries and checks API health; on failure it restores the previous binaries. It does not migrate adapters or guarantee rollback of future incompatible database schemas. Back up state before upgrading.
+
+Local acceptance includes 1/5/20 GiB transfers at 1/4/8/16 streams, independent SHA-256 checks, SIGKILL recovery, live upgrade with changed concurrency and real browser fixtures. These loopback tests are not internet throughput measurements. The 16-stream 1 GiB case regressed; more streams are not necessarily faster.

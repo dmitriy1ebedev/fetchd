@@ -71,12 +71,16 @@ pub fn recover(database: &Path, max_attempts: i64) -> Result<RecoveryReport> {
         (1..=20).contains(&max_attempts),
         "invalid recovery attempt limit"
     );
-    let mut queue = Queue::open(database)?;
+    let mut queue = if database.exists() {
+        Queue::open_existing(database)?
+    } else {
+        Queue::open(database)?
+    };
     let mut report = RecoveryReport {
         expired: queue.recover_expired()?,
         ..RecoveryReport::default()
     };
-    for job in queue.list()? {
+    for job in queue.recovering()? {
         if job.state != "RECOVERING" {
             continue;
         }
@@ -106,12 +110,18 @@ pub fn recover(database: &Path, max_attempts: i64) -> Result<RecoveryReport> {
                 continue;
             }
         };
-        if !lock.metadata()?.is_file() {
+        let meta = lock.metadata()?;
+        if !meta.is_file() || meta.nlink() != 1 || meta.uid() != rustix::process::geteuid().as_raw()
+        {
             report.deferred += 1;
             continue;
         }
         if FileExt::try_lock_exclusive(&lock).is_err() {
             report.locked += 1;
+            continue;
+        }
+        if job.engine != "http" && crate::cleanup::browser_partial(&destination, &job.id).is_err() {
+            report.deferred += 1;
             continue;
         }
         match fs::symlink_metadata(&destination) {
@@ -140,6 +150,9 @@ pub fn recover(database: &Path, max_attempts: i64) -> Result<RecoveryReport> {
                 report.deferred += 1;
                 continue;
             }
+        }
+        if queue.requested_control(&job.id)?.as_deref() == Some("cancel") {
+            crate::cleanup::partials(&destination)?;
         }
         if queue.requeue_recovered(&job.id, max_attempts)? {
             if job.attempts >= max_attempts {

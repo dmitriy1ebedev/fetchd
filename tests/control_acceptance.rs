@@ -12,6 +12,11 @@ use tokio::{
 };
 fn fixture(url: String, body: &[u8]) -> (TempDir, String) {
     let d = tempfile::tempdir().unwrap();
+    std::fs::set_permissions(
+        d.path(),
+        <std::fs::Permissions as std::os::unix::fs::PermissionsExt>::from_mode(0o700),
+    )
+    .unwrap();
     let mut q = Queue::open(&d.path().join("db")).unwrap();
     let id = q
         .add(&NewJob {
@@ -177,4 +182,32 @@ async fn pause_stalled_network() {
         Outcome::Controlled(id.clone())
     );
     assert_eq!(q.get(&id).unwrap().unwrap().state, "PAUSED");
+}
+
+#[test]
+fn idle_cancel_reclaims_only_attempted_partials() {
+    let (d, id) = fixture("http://127.0.0.1:9/file".into(), b"abc");
+    let mut q = Queue::open(&d.path().join("db")).unwrap();
+    let job = q.claim_leased(60).unwrap().unwrap();
+    assert_eq!(job.id, id);
+    assert!(q.control(&id, "pause", None).unwrap());
+    // Simulate an interrupted worker and let recovery settle its pause.
+    let conn = rusqlite::Connection::open(d.path().join("db")).unwrap();
+    conn.execute("UPDATE worker_leases SET expires_at=0", [])
+        .unwrap();
+    for name in [
+        "file.part",
+        "file.segments.part",
+        "file.segments.json",
+        "unrelated.part",
+    ] {
+        std::fs::write(d.path().join(name), b"abc").unwrap();
+    }
+    recover(&d.path().join("db"), 5).unwrap();
+    assert_eq!(q.get(&id).unwrap().unwrap().state, "PAUSED");
+    assert!(q.control(&id, "cancel", None).unwrap());
+    for name in ["file.part", "file.segments.part", "file.segments.json"] {
+        assert!(!d.path().join(name).exists());
+    }
+    assert!(d.path().join("unrelated.part").exists());
 }

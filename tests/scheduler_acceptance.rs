@@ -182,3 +182,58 @@ async fn scheduler_processes_multiple_jobs() {
     }
     server.abort();
 }
+
+#[tokio::test]
+async fn bounded_shutdown_requeues_without_lease_wait() {
+    let dir = state();
+    let guard = DaemonGuard::acquire(dir.path()).unwrap();
+    let db = guard.database();
+    let listener = tokio::net::TcpListener::bind("127.0.0.1:0").await.unwrap();
+    let addr = listener.local_addr().unwrap();
+    let server = tokio::spawn(async move {
+        let (_s, _) = listener.accept().await.unwrap();
+        sleep(Duration::from_secs(30)).await;
+    });
+    let mut q = Queue::open(&db).unwrap();
+    let id = q
+        .add(&NewJob {
+            url: format!("http://{addr}/slow"),
+            destination: dir.path().join("slow").to_string_lossy().into(),
+            sha256: None,
+            expected_size: None,
+            priority: 0,
+            idempotency_key: "drain".into(),
+        })
+        .unwrap();
+    let (tx, rx) = watch::channel(false);
+    let task = tokio::spawn(run_scheduler(
+        guard,
+        DaemonConfig {
+            concurrency: 1,
+            shutdown_timeout_seconds: 1,
+            transfer_timeout_seconds: 60,
+            ..config()
+        },
+        rx,
+    ));
+    timeout(Duration::from_secs(5), async {
+        loop {
+            if q.get(&id).unwrap().unwrap().state == "RUNNING" {
+                break;
+            }
+            sleep(Duration::from_millis(50)).await;
+        }
+    })
+    .await
+    .unwrap();
+    tx.send(true).unwrap();
+    let report = timeout(Duration::from_secs(8), task)
+        .await
+        .unwrap()
+        .unwrap()
+        .unwrap();
+    assert_eq!(report.aborted, 1);
+    assert_eq!(q.get(&id).unwrap().unwrap().state, "QUEUED");
+    assert!(DaemonGuard::acquire(dir.path()).is_ok());
+    server.abort();
+}

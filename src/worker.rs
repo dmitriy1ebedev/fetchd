@@ -44,7 +44,11 @@ impl Worker {
         Ok(self)
     }
     pub async fn run_once(&self) -> Result<Outcome> {
-        let mut queue = Queue::open(&self.database)?;
+        let mut queue = if self.database.exists() {
+            Queue::open_existing(&self.database)?
+        } else {
+            Queue::open(&self.database)?
+        };
 
         let Some(job) = queue.claim_leased(self.lease_ttl)? else {
             return Ok(Outcome::Idle);
@@ -60,7 +64,15 @@ impl Worker {
 
         heartbeat.set_missed_tick_behavior(tokio::time::MissedTickBehavior::Delay);
 
+        let last_gate = std::sync::Mutex::new(None::<std::time::Instant>);
         let gate = |publish: bool| -> Result<()> {
+            let mut last = last_gate
+                .lock()
+                .map_err(|_| anyhow::anyhow!("gate poisoned"))?;
+            if !publish && last.is_some_and(|t| t.elapsed() < Duration::from_millis(250)) {
+                return Ok(());
+            }
+
             let q = Queue::open_existing(&self.database)?;
             ensure!(q.lease_valid(&job.id, owner)?, "lease lost");
             if publish {
@@ -68,6 +80,7 @@ impl Worker {
             } else {
                 ensure!(q.requested_control(&job.id)?.is_none(), "control requested");
             }
+            *last = Some(std::time::Instant::now());
             Ok(())
         };
         let mut progress_tick = tokio::time::interval(Duration::from_secs(1));
@@ -81,6 +94,16 @@ impl Worker {
         let fallback = std::sync::atomic::AtomicBool::new(false);
         let live_bytes = std::sync::atomic::AtomicU64::new(0);
         let transfer = tokio::time::timeout(self.timeout, async {
+            if job.engine != "http" {
+                return crate::browser::transfer(
+                    &job,
+                    &self.database,
+                    owner,
+                    &gate,
+                    self.segment_parallel,
+                )
+                .await;
+            }
             if self.segment_parallel > 1
                 && let (Some(n), Some(sha)) = (size, job.sha256.as_deref())
                 && n >= 8 * 1024 * 1024
@@ -121,6 +144,7 @@ impl Worker {
 
         tokio::pin!(transfer);
 
+        let mut last_sample = (job.downloaded, std::time::Instant::now());
         let result = loop {
             tokio::select! {
                 result = &mut transfer => {
@@ -128,6 +152,7 @@ impl Worker {
                 }
 
                 _ = progress_tick.tick() => {
+                    if job.engine != "http" { continue; }
                     if segmented && !fallback.load(std::sync::atomic::Ordering::Relaxed) {
                         queue.progress_leased(&job.id, owner, i64::try_from(live_bytes.load(std::sync::atomic::Ordering::Relaxed))?)?;
                     } else if let Ok(meta)=std::fs::symlink_metadata(&partial)
@@ -135,6 +160,14 @@ impl Worker {
                         && size.is_none_or(|n|meta.len()<=n)
                     {
                         queue.progress_leased(&job.id,owner,i64::try_from(meta.len())?)?;
+                    }
+                    if let Some(current)=queue.get(&job.id)? {
+                        let now=std::time::Instant::now();
+                        let elapsed=now.duration_since(last_sample.1).as_secs_f64();
+                        if elapsed>=0.5 {
+                            queue.sample_rate(&job.id,owner,current.downloaded.saturating_sub(last_sample.0).max(0) as f64/elapsed)?;
+                            last_sample=(current.downloaded,now);
+                        }
                     }
                 }
                 _ = heartbeat.tick() => {
@@ -186,30 +219,53 @@ impl Worker {
                 }
                 let transient = match failure {
                     Err(_) => anyhow::bail!("transfer timeout; lease recovery required"),
-                    Ok(Err(ref e)) => {
-                        let m = e.to_string();
-                        m == "HTTP transport failed"
-                            || m == "HTTP body interrupted; partial preserved"
-                            || m == "incomplete response; partial preserved"
-                            || matches!(
-                                m.as_str(),
-                                "HTTP 408"
-                                    | "HTTP 429"
-                                    | "HTTP 500"
-                                    | "HTTP 502"
-                                    | "HTTP 503"
-                                    | "HTTP 504"
-                            )
-                    }
+                    Ok(Err(ref e)) => e
+                        .downcast_ref::<crate::transfer_error::TransferError>()
+                        .is_some_and(|e| e.transient()),
                     _ => false,
                 };
-                if transient && queue.schedule_retry(&job.id, owner, self.max_attempts)? {
+                let category = match &failure {
+                    Ok(Err(e)) => {
+                        let m = e.to_string();
+                        if e.downcast_ref::<crate::transfer_error::TransferError>()
+                            .is_some()
+                            || matches!(
+                                m.as_str(),
+                                "invalid segment range"
+                                    | "invalid encoding"
+                                    | "segment oversized"
+                                    | "browser transfer failed"
+                            )
+                        {
+                            m
+                        } else {
+                            "non-retryable transfer failure".into()
+                        }
+                    }
+                    _ => "transfer failure".into(),
+                };
+                if transient
+                    && queue.schedule_retry(
+                        &job.id,
+                        owner,
+                        self.max_attempts,
+                        &category,
+                        match &failure {
+                            Ok(Err(e)) => e
+                                .downcast_ref::<crate::transfer_error::TransferError>()
+                                .and_then(crate::transfer_error::TransferError::retry_after)
+                                .unwrap_or(0),
+                            _ => 0,
+                        },
+                    )?
+                {
                     return Ok(Outcome::Controlled(job.id.clone()));
                 }
                 if queue.settle_control(&job.id, owner)? {
                     return Ok(Outcome::Controlled(job.id.clone()));
                 }
-                queue.finish_leased(&job.id, owner, false)?;
+                tracing::warn!(job_id=%job.id,reason=%category,"transfer failed");
+                queue.finish_leased_reason(&job.id, owner, false, &category)?;
 
                 Ok(Outcome::Failed(job.id.clone()))
             }

@@ -1,3 +1,4 @@
+use crate::transfer_error::TransferError;
 use anyhow::{Context, Result, bail, ensure};
 use fs2::FileExt;
 use reqwest::{Client, StatusCode, Url, header};
@@ -168,7 +169,7 @@ async fn fetch(
     let request = crate::credentials::authorize(request, url)?;
     let mut response = guarded_wait(request.send(), gate)
         .await?
-        .map_err(|_| anyhow::anyhow!("HTTP transport failed"))?;
+        .map_err(|_| TransferError::Transport)?;
 
     if let Some(encoding) = response.headers().get(header::CONTENT_ENCODING) {
         ensure!(
@@ -217,7 +218,10 @@ async fn fetch(
             Some(remote_total)
         }
 
-        status => bail!("HTTP {}", status.as_u16()),
+        status => bail!(TransferError::from_response(
+            status.as_u16(),
+            response.headers()
+        )),
     };
 
     let mut hash = if offset > 0 {
@@ -268,7 +272,7 @@ async fn fetch(
             Err(_) => {
                 writer.flush().await?;
                 writer.get_ref().sync_all().await?;
-                bail!("HTTP body interrupted; partial preserved");
+                bail!(TransferError::Interrupted);
             }
         };
 
@@ -311,7 +315,7 @@ async fn fetch(
     drop(writer);
 
     if total.is_some_and(|total| current != total) {
-        bail!("incomplete response; partial preserved");
+        bail!(TransferError::Incomplete);
     }
 
     let actual = hex::encode(hash.finalize());
@@ -432,7 +436,12 @@ pub(crate) async fn download_controlled(
                     return Err(e);
                 }
 
-                tokio::time::sleep(Duration::from_secs(u64::from(attempt * 5))).await;
+                let delay = e
+                    .downcast_ref::<TransferError>()
+                    .and_then(TransferError::retry_after)
+                    .unwrap_or(0)
+                    .max(u64::from(attempt * 5));
+                tokio::time::sleep(Duration::from_secs(delay)).await;
             }
         }
     }

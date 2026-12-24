@@ -325,3 +325,28 @@ fn published_hardlink_partial_preserved() {
     assert_eq!(fs::read(&f.dst).unwrap(), BODY);
     assert_eq!(fs::read(&part).unwrap(), BODY);
 }
+
+#[test]
+fn browser_recovery_removes_only_owned_stage() {
+    use std::os::unix::fs::PermissionsExt;
+    let f = Fixture::new(true);
+    let parent = f.dst.parent().unwrap();
+    fs::set_permissions(parent, fs::Permissions::from_mode(0o700)).unwrap();
+    let conn = Connection::open(&f.db).unwrap();
+    conn.execute(
+        "INSERT INTO job_browser(job_id,engine) VALUES(?1,'chromium')",
+        [&f.id],
+    )
+    .unwrap();
+    let owned = parent.join(format!(".browser-{}", f.id));
+    let other = parent.join(format!(".browser-{}", uuid::Uuid::new_v4()));
+    for p in [&owned, &other] {
+        fs::create_dir(p).unwrap();
+        fs::set_permissions(p, fs::Permissions::from_mode(0o700)).unwrap();
+        fs::write(p.join("payload"), BODY).unwrap();
+    }
+    f.expire();
+    assert_eq!(recover(&f.db, 3).unwrap().requeued, 1);
+    assert!(!owned.exists());
+    assert_eq!(fs::read(other.join("payload")).unwrap(), BODY);
+}

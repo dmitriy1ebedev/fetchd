@@ -14,6 +14,10 @@ pub struct Job {
     pub state: String,
     pub priority: i64,
     pub downloaded: i64,
+    pub updated_at: i64,
+    pub bytes_per_second: Option<f64>,
+    pub engine: String,
+    pub total_bytes: Option<i64>,
     pub attempts: i64,
     pub worker: Option<String>,
     pub error: Option<String>,
@@ -34,7 +38,7 @@ pub struct Queue {
 }
 
 const COLUMNS: &str = "id,url,destination,sha256,expected_size,state,\
-     priority,downloaded,attempts,worker,error";
+     priority,downloaded,attempts,worker,error,updated_at,(SELECT rate FROM job_rates WHERE job_id=jobs.id AND sampled_at>=unixepoch()-5 AND jobs.state='RUNNING'),COALESCE((SELECT engine FROM job_browser WHERE job_id=jobs.id),'http'),COALESCE(expected_size,(SELECT total FROM job_browser WHERE job_id=jobs.id))";
 
 fn read_job(row: &rusqlite::Row<'_>) -> rusqlite::Result<Job> {
     Ok(Job {
@@ -49,6 +53,10 @@ fn read_job(row: &rusqlite::Row<'_>) -> rusqlite::Result<Job> {
         attempts: row.get(8)?,
         worker: row.get(9)?,
         error: row.get(10)?,
+        updated_at: row.get(11)?,
+        bytes_per_second: row.get(12)?,
+        engine: row.get(13)?,
+        total_bytes: row.get(14)?,
     })
 }
 
@@ -129,10 +137,19 @@ impl Queue {
           WHEN NEW.state IN ('PAUSED','CANCELLED','COMPLETED','FAILED')
           BEGIN DELETE FROM job_control WHERE job_id=NEW.id; END;",
         )?;
+        conn.execute_batch("CREATE TABLE IF NOT EXISTS job_rates(job_id TEXT PRIMARY KEY REFERENCES jobs(id) ON DELETE CASCADE,rate REAL NOT NULL,sampled_at INTEGER NOT NULL)")?;
+        conn.execute_batch("CREATE TABLE IF NOT EXISTS job_browser(job_id TEXT PRIMARY KEY REFERENCES jobs(id) ON DELETE CASCADE,engine TEXT NOT NULL,total INTEGER)")?;
         Ok(Self { conn })
     }
 
     pub fn add(&mut self, job: &NewJob) -> Result<String> {
+        self.add_engine(job, "http")
+    }
+    pub fn add_engine(&mut self, job: &NewJob, engine: &str) -> Result<String> {
+        ensure!(
+            matches!(engine, "http" | "webkit" | "chromium"),
+            "invalid engine"
+        );
         ensure!(
             !job.idempotency_key.is_empty() && job.idempotency_key.len() <= 128,
             "invalid idempotency key"
@@ -145,6 +162,10 @@ impl Queue {
             "destination must be absolute"
         );
 
+        ensure!(
+            !job.url.chars().any(char::is_control),
+            "invalid URL control character"
+        );
         let url = reqwest::Url::parse(&job.url)?;
 
         ensure!(
@@ -199,6 +220,12 @@ impl Queue {
                 "idempotency key conflict"
             );
 
+            let old: String = tx.query_row(
+                "SELECT COALESCE((SELECT engine FROM job_browser WHERE job_id=?1),'http')",
+                [&id],
+                |r| r.get(0),
+            )?;
+            ensure!(old == engine, "idempotency engine conflict");
             tx.commit()?;
             return Ok(id);
         }
@@ -221,6 +248,12 @@ impl Queue {
             ],
         )?;
 
+        if engine != "http" {
+            tx.execute(
+                "INSERT INTO job_browser(job_id,engine) VALUES(?1,?2)",
+                params![id, engine],
+            )?;
+        }
         tx.commit()?;
         Ok(id)
     }
@@ -231,6 +264,27 @@ impl Queue {
         Ok(self.conn.query_row(&sql, [id], read_job).optional()?)
     }
 
+    pub(crate) fn ready_count(&self) -> Result<usize> {
+        let n:i64=self.conn.query_row("SELECT count(*) FROM jobs WHERE state='QUEUED' OR (state='RETRY_WAIT' AND updated_at<=unixepoch())",[],|r|r.get(0))?;
+        Ok(usize::try_from(n)?)
+    }
+    pub(crate) fn recovering(&self) -> Result<Vec<Job>> {
+        let sql = format!("SELECT {COLUMNS} FROM jobs WHERE state='RECOVERING'");
+        let mut stmt = self.conn.prepare(&sql)?;
+        Ok(stmt
+            .query_map([], read_job)?
+            .collect::<rusqlite::Result<Vec<_>>>()?)
+    }
+    pub fn list_page(&self, limit: u32, offset: u32) -> Result<Vec<Job>> {
+        ensure!((1..=1000).contains(&limit), "invalid page size");
+        let sql = format!(
+            "SELECT {COLUMNS} FROM jobs ORDER BY priority DESC,created_at,rowid LIMIT ?1 OFFSET ?2"
+        );
+        let mut stmt = self.conn.prepare(&sql)?;
+        Ok(stmt
+            .query_map(params![limit, offset], read_job)?
+            .collect::<rusqlite::Result<Vec<_>>>()?)
+    }
     pub fn list(&self) -> Result<Vec<Job>> {
         let sql = format!(
             "SELECT {COLUMNS} FROM jobs
@@ -355,16 +409,7 @@ impl Queue {
     }
 
     pub fn cancel_queued(&self, id: &str) -> Result<()> {
-        let changed = self.conn.execute(
-            "UPDATE jobs
-             SET state='CANCELLED',
-                 updated_at=unixepoch()
-             WHERE id=?1 AND state='QUEUED'",
-            [id],
-        )?;
-
-        ensure!(changed == 1, "job cannot be cancelled");
-
+        ensure!(self.cancel_idle(id, true)?, "job cannot be cancelled");
         Ok(())
     }
 }
@@ -424,6 +469,11 @@ impl Queue {
         Ok(Some(job))
     }
 
+    // Called only by the singleton scheduler after all its workers have joined.
+    pub(crate) fn expire_shutdown_leases(&self) -> Result<()> {
+        self.conn.execute("UPDATE worker_leases SET expires_at=unixepoch()-1 WHERE job_id IN (SELECT id FROM jobs WHERE state IN ('RUNNING','VERIFYING'))",[])?;
+        Ok(())
+    }
     pub fn renew_lease(&self, id: &str, owner: &str, ttl: i64) -> Result<()> {
         ensure!((10..=3600).contains(&ttl), "invalid lease TTL");
 
@@ -466,6 +516,14 @@ impl Queue {
     }
 
     pub fn recover_expired(&mut self) -> Result<usize> {
+        let pending:bool=self.conn.query_row("SELECT EXISTS(SELECT 1 FROM jobs j JOIN worker_leases l ON l.job_id=j.id WHERE j.state IN ('RUNNING','VERIFYING') AND l.owner=j.worker AND l.expires_at<=unixepoch()) OR EXISTS(SELECT 1 FROM jobs j JOIN worker_leases l ON l.job_id=j.id WHERE j.state='RECOVERING')",[],|r|r.get(0))?;
+        if !pending {
+            return Ok(0);
+        }
+        let eligible:bool=self.conn.query_row("SELECT EXISTS(SELECT 1 FROM worker_leases l JOIN jobs j ON j.id=l.job_id WHERE j.state IN ('RUNNING','VERIFYING') AND j.worker=l.owner AND l.expires_at<=unixepoch()) OR EXISTS(SELECT 1 FROM worker_leases l JOIN jobs j ON j.id=l.job_id WHERE j.state='RECOVERING')",[],|r|r.get(0))?;
+        if !eligible {
+            return Ok(0);
+        }
         let tx = self
             .conn
             .transaction_with_behavior(TransactionBehavior::Immediate)?;
@@ -501,6 +559,15 @@ impl Queue {
     }
 
     pub fn finish_leased(&mut self, id: &str, owner: &str, success: bool) -> Result<()> {
+        self.finish_leased_reason(id, owner, success, "Transport failed")
+    }
+    pub(crate) fn finish_leased_reason(
+        &mut self,
+        id: &str,
+        owner: &str,
+        success: bool,
+        reason: &str,
+    ) -> Result<()> {
         let tx = self
             .conn
             .transaction_with_behavior(TransactionBehavior::Immediate)?;
@@ -512,7 +579,7 @@ impl Queue {
              SET state=?1,
                  worker=NULL,
                  error=CASE WHEN ?1='FAILED'
-                     THEN 'Transport failed'
+                     THEN ?4
                      ELSE NULL END,
                  updated_at=unixepoch()
              WHERE id=?2
@@ -525,7 +592,7 @@ impl Queue {
                      AND l.owner=?3
                      AND l.expires_at>unixepoch()
                )",
-            params![state, id, owner],
+            params![state, id, owner, reason],
         )?;
 
         ensure!(changed == 1, "lease completion rejected");
@@ -636,10 +703,12 @@ impl Queue {
                 return Ok(true);
             }
         }
+        if action == "cancel" {
+            return self.cancel_idle(id, false);
+        }
         let n=match action {
             "pause"=>self.conn.execute("UPDATE jobs SET state='PAUSED',updated_at=unixepoch() WHERE id=?1 AND state IN ('QUEUED','RETRY_WAIT') AND worker IS NULL",[id])?,
             "resume"=>self.conn.execute("UPDATE jobs SET state='QUEUED',updated_at=unixepoch() WHERE id=?1 AND state='PAUSED' AND worker IS NULL",[id])?,
-            "cancel"=>self.conn.execute("UPDATE jobs SET state='CANCELLED',updated_at=unixepoch() WHERE id=?1 AND state IN ('QUEUED','PAUSED','RETRY_WAIT') AND worker IS NULL",[id])?,
             "retry"=>self.conn.execute("UPDATE jobs SET state='QUEUED',attempts=0,error=NULL,updated_at=unixepoch() WHERE id=?1 AND state='FAILED' AND worker IS NULL AND NOT EXISTS (SELECT 1 FROM jobs other WHERE other.destination=jobs.destination AND other.state NOT IN ('COMPLETED','FAILED','CANCELLED'))",[id])?,
             "priority"=>{let p=priority.unwrap_or(101);ensure!((-100..=100).contains(&p),"invalid priority");self.conn.execute("UPDATE jobs SET priority=?2,updated_at=CASE WHEN state='RETRY_WAIT' THEN updated_at ELSE unixepoch() END WHERE id=?1 AND state IN ('QUEUED','PAUSED','RETRY_WAIT')",params![id,p])?},
             _=>anyhow::bail!("unsupported action"),
@@ -676,7 +745,16 @@ impl Queue {
         let tx = self
             .conn
             .transaction_with_behavior(TransactionBehavior::Immediate)?;
-        let n=tx.execute("UPDATE jobs SET state=CASE (SELECT action FROM job_control WHERE job_id=?1) WHEN 'pause' THEN 'PAUSED' ELSE 'CANCELLED' END,worker=NULL,updated_at=unixepoch()
+        let cancelled:Option<String>=tx.query_row("SELECT destination FROM jobs WHERE id=?1 AND worker=?2 AND state='RUNNING' AND EXISTS(SELECT 1 FROM job_control WHERE job_id=?1 AND action='cancel') AND EXISTS(SELECT 1 FROM worker_leases WHERE job_id=?1 AND owner=?2 AND expires_at>unixepoch())",params![id,owner],|r|r.get(0)).optional()?;
+        let _cleanup_lock = if let Some(dst) = cancelled {
+            let dst = Path::new(&dst);
+            let lock = crate::cleanup::lock(dst)?;
+            crate::cleanup::partials(dst)?;
+            Some(lock)
+        } else {
+            None
+        };
+        let n=tx.execute("UPDATE jobs SET state=CASE (SELECT action FROM job_control WHERE job_id=?1) WHEN 'pause' THEN 'PAUSED' ELSE 'CANCELLED' END,downloaded=CASE WHEN (SELECT action FROM job_control WHERE job_id=?1)='cancel' THEN 0 ELSE downloaded END,worker=NULL,updated_at=unixepoch()
         WHERE id=?1 AND worker=?2 AND state='RUNNING' AND EXISTS (SELECT 1 FROM job_control WHERE job_id=?1)
         AND EXISTS (SELECT 1 FROM worker_leases WHERE job_id=?1 AND owner=?2 AND expires_at>unixepoch())",params![id,owner])?;
         if n == 1 {
@@ -697,14 +775,16 @@ impl Queue {
         id: &str,
         owner: &str,
         max_attempts: i64,
+        reason: &str,
+        retry_after: u64,
     ) -> Result<bool> {
         let tx = self
             .conn
             .transaction_with_behavior(TransactionBehavior::Immediate)?;
-        let n=tx.execute("UPDATE jobs SET state='RETRY_WAIT',worker=NULL,error='Transient transport failure',updated_at=unixepoch()+min(300,5*(1 << min(attempts-1,6)))
+        let n=tx.execute("UPDATE jobs SET state='RETRY_WAIT',worker=NULL,error=?4,updated_at=unixepoch()+max(min(300,5*(1 << min(attempts-1,6))),?5)
           WHERE id=?1 AND worker=?2 AND state='RUNNING' AND attempts<?3
           AND NOT EXISTS (SELECT 1 FROM job_control WHERE job_id=?1)
-          AND EXISTS (SELECT 1 FROM worker_leases WHERE job_id=?1 AND owner=?2 AND expires_at>unixepoch())",params![id,owner,max_attempts])?;
+          AND EXISTS (SELECT 1 FROM worker_leases WHERE job_id=?1 AND owner=?2 AND expires_at>unixepoch())",params![id,owner,max_attempts,reason,retry_after.min(3600) as i64])?;
         if n == 1 {
             tx.execute(
                 "DELETE FROM worker_leases WHERE job_id=?1 AND owner=?2",
@@ -736,5 +816,46 @@ impl Queue {
         let n=self.conn.execute("INSERT INTO job_digests(job_id,sha256) SELECT id,?3 FROM jobs WHERE id=?1 AND worker=?2 AND state='VERIFYING' AND EXISTS(SELECT 1 FROM worker_leases WHERE job_id=?1 AND owner=?2 AND expires_at>unixepoch()) ON CONFLICT(job_id) DO UPDATE SET sha256=excluded.sha256",params![id,owner,digest])?;
         ensure!(n == 1, "digest lease rejected");
         Ok(())
+    }
+}
+
+impl Queue {
+    pub fn sample_rate(&self, id: &str, owner: &str, rate: f64) -> Result<()> {
+        ensure!(rate.is_finite() && rate >= 0.0, "invalid rate");
+        self.conn.execute("INSERT INTO job_rates(job_id,rate,sampled_at) SELECT id,?3,unixepoch() FROM jobs WHERE id=?1 AND worker=?2 AND state='RUNNING' AND EXISTS(SELECT 1 FROM worker_leases WHERE job_id=?1 AND owner=?2 AND expires_at>unixepoch()) ON CONFLICT(job_id) DO UPDATE SET rate=excluded.rate,sampled_at=excluded.sampled_at",params![id,owner,rate])?;
+        Ok(())
+    }
+}
+
+impl Queue {
+    pub fn browser_total(&self, id: &str, owner: &str, total: i64) -> Result<()> {
+        ensure!(total > 0, "invalid total");
+        self.conn.execute("UPDATE job_browser SET total=?3 WHERE job_id=?1 AND EXISTS(SELECT 1 FROM jobs JOIN worker_leases ON jobs.id=worker_leases.job_id WHERE jobs.id=?1 AND jobs.worker=?2 AND jobs.state='RUNNING' AND worker_leases.owner=?2 AND expires_at>unixepoch())",params![id,owner,total])?;
+        Ok(())
+    }
+}
+
+impl Queue {
+    fn cancel_idle(&self, id: &str, queued_only: bool) -> Result<bool> {
+        let tx = rusqlite::Transaction::new_unchecked(&self.conn, TransactionBehavior::Immediate)?;
+        let job:Option<(String,i64)>=tx.query_row("SELECT destination,attempts FROM jobs WHERE id=?1 AND worker IS NULL AND (state='QUEUED' OR (?2=0 AND state IN ('PAUSED','RETRY_WAIT')))",params![id,queued_only],|r|Ok((r.get(0)?,r.get(1)?))).optional()?;
+        let Some((dst, attempts)) = job else {
+            return Ok(false);
+        };
+        let _lock = if attempts > 0 {
+            let dst = Path::new(&dst);
+            let lock = crate::cleanup::lock(dst)?;
+            crate::cleanup::partials(dst)?;
+            Some(lock)
+        } else {
+            None
+        };
+        tx.execute(
+            "UPDATE jobs SET state='CANCELLED',downloaded=0,updated_at=unixepoch() WHERE id=?1",
+            [id],
+        )?;
+        tx.execute("DELETE FROM job_rates WHERE job_id=?1", [id])?;
+        tx.commit()?;
+        Ok(true)
     }
 }

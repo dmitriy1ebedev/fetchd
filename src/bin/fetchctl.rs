@@ -21,6 +21,8 @@ enum Command {
     Add {
         #[arg(long)]
         url: String,
+        #[arg(long, default_value="http", value_parser=["http","webkit","chromium"])]
+        engine: String,
         #[arg(long)]
         out: String,
         #[arg(long)]
@@ -61,7 +63,7 @@ async fn main() -> Result<()> {
         Ok(c.post(format!("{b}/jobs/{id}/control"))
             .json(&json!({"action":action,"priority":p})))
     };
-    let r=match a.command{Command::Status=>c.get(format!("{b}/health")),Command::List=>c.get(format!("{b}/jobs")),Command::Show{id}=>{uuid::Uuid::parse_str(&id)?;c.get(format!("{b}/jobs/{id}"))},Command::Add{url,out,sha256,size,key}=>c.post(format!("{b}/jobs")).json(&json!({"url":url,"destination":out,"sha256":sha256,"expected_size":size,"priority":0,"idempotency_key":key})),Command::Pause{id}=>control(id,"pause",None)?,Command::Resume{id}=>control(id,"resume",None)?,Command::Cancel{id}=>control(id,"cancel",None)?,Command::Retry{id}=>control(id,"retry",None)?,Command::Priority{id,value}=>control(id,"priority",Some(value))?};
+    let r=match a.command{Command::Status=>c.get(format!("{b}/health")),Command::List=>c.get(format!("{b}/jobs")),Command::Show{id}=>{uuid::Uuid::parse_str(&id)?;c.get(format!("{b}/jobs/{id}"))},Command::Add{url,out,sha256,size,key,engine}=>c.post(format!("{b}/jobs")).json(&json!({"url":url,"engine":engine,"destination":out,"sha256":sha256,"expected_size":size,"priority":0,"idempotency_key":key})),Command::Pause{id}=>control(id,"pause",None)?,Command::Resume{id}=>control(id,"resume",None)?,Command::Cancel{id}=>control(id,"cancel",None)?,Command::Retry{id}=>control(id,"retry",None)?,Command::Priority{id,value}=>control(id,"priority",Some(value))?};
     let r = r.bearer_auth(t.trim()).send().await?;
     let status = r.status();
     let body: Value = r.json().await?;

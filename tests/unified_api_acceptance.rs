@@ -11,6 +11,21 @@ use tokio::{
 };
 #[tokio::test]
 async fn api_scheduler_download() {
+    exercise("http").await;
+}
+#[tokio::test]
+#[ignore = "requires trusted-agent mode and installed adapters"]
+async fn browser_api_scheduler_download() {
+    assert_eq!(
+        std::env::var("FETCHD_NETWORK_MODE").as_deref(),
+        Ok("trusted-agent")
+    );
+    for engine in ["webkit", "chromium"] {
+        exercise(engine).await;
+        println!("{engine} API_SCHEDULER_PASS");
+    }
+}
+async fn exercise(engine: &str) {
     let dir = tempfile::tempdir().unwrap();
     fs::set_permissions(dir.path(), fs::Permissions::from_mode(0o700)).unwrap();
     let root = dir.path().join("downloads");
@@ -28,7 +43,21 @@ async fn api_scheduler_download() {
     let fixture_task = tokio::spawn(async move {
         axum::serve(
             fixture,
-            axum::Router::new().route("/file", axum::routing::get(move || async move { body })),
+            axum::Router::new().route(
+                "/file",
+                axum::routing::get(move || async move {
+                    (
+                        [
+                            (axum::http::header::CONTENT_TYPE, "application/octet-stream"),
+                            (
+                                axum::http::header::CONTENT_DISPOSITION,
+                                "attachment; filename=payload.bin",
+                            ),
+                        ],
+                        body,
+                    )
+                }),
+            ),
         )
         .await
         .unwrap();
@@ -45,7 +74,7 @@ async fn api_scheduler_download() {
             concurrency: 2,
             poll_millis: 100,
             shutdown_timeout_seconds: 3,
-            transfer_timeout_seconds: 5,
+            transfer_timeout_seconds: 30,
             ..Default::default()
         },
         rx,
@@ -63,8 +92,8 @@ async fn api_scheduler_download() {
             .status(),
         401
     );
-    let payload = serde_json::json!({"url":format!("http://{fixture_addr}/file"),
-        "destination":"payload","sha256":hex::encode(Sha256::digest(body.as_bytes())),
+    let payload = serde_json::json!({"url":format!("http://{fixture_addr}/file{}",if engine=="http"{""}else{"#fixture"}),
+        "engine":engine,"destination":"payload","sha256":hex::encode(Sha256::digest(body.as_bytes())),
         "expected_size":body.len(),"priority":0,"idempotency_key":"unified-test"});
     let response = client
         .post(format!("{base}/jobs"))
@@ -89,6 +118,8 @@ async fn api_scheduler_download() {
                 .json()
                 .await
                 .unwrap();
+            assert_eq!(job["engine"], engine);
+            assert!(job.get("url").is_none());
             if job["state"] == "COMPLETED" {
                 break;
             }
@@ -97,6 +128,46 @@ async fn api_scheduler_download() {
     })
     .await
     .unwrap();
+    if engine == "http" {
+        let marker = "synthetic-secret-redaction-marker";
+        let failed=client.post(format!("{base}/jobs")).bearer_auth(&token).json(&serde_json::json!({"url":format!("http://{fixture_addr}/missing?token={marker}"),"destination":"missing","sha256":"a".repeat(64),"expected_size":1,"priority":0,"idempotency_key":"missing-test"})).send().await.unwrap();
+        assert_eq!(failed.status(), 202);
+        let failed: serde_json::Value = failed.json().await.unwrap();
+        let fid = failed["id"].as_str().unwrap();
+        timeout(Duration::from_secs(10), async {
+            loop {
+                let raw = client
+                    .get(format!("{base}/jobs/{fid}"))
+                    .bearer_auth(&token)
+                    .send()
+                    .await
+                    .unwrap()
+                    .text()
+                    .await
+                    .unwrap();
+                assert!(!raw.contains(marker));
+                let job: serde_json::Value = serde_json::from_str(&raw).unwrap();
+                if job["state"] == "FAILED" {
+                    assert_eq!(job["error"], "HTTP 404");
+                    break;
+                }
+                sleep(Duration::from_millis(100)).await;
+            }
+        })
+        .await
+        .unwrap();
+        let raw = client
+            .get(format!("{base}/jobs?limit=100"))
+            .bearer_auth(&token)
+            .send()
+            .await
+            .unwrap()
+            .text()
+            .await
+            .unwrap();
+        assert!(!raw.contains(marker));
+        assert!(raw.contains("HTTP 404"));
+    }
     assert_eq!(fs::read(root.join("payload")).unwrap(), body.as_bytes());
     assert!(DaemonGuard::acquire(dir.path()).is_err());
     tx.send(true).unwrap();

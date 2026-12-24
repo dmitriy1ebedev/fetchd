@@ -1,7 +1,7 @@
 use crate::queue::{NewJob, Queue};
 use axum::{
     Json, Router,
-    extract::{DefaultBodyLimit, Path, Request, State},
+    extract::{DefaultBodyLimit, Path, Query, Request, State},
     http::StatusCode,
     middleware::{self, Next},
     response::{IntoResponse, Response},
@@ -43,7 +43,14 @@ async fn db<T: Send + 'static>(
     s: Api,
     f: impl FnOnce(&mut Queue) -> anyhow::Result<T> + Send + 'static,
 ) -> anyhow::Result<T> {
-    tokio::task::spawn_blocking(move || f(&mut Queue::open(&s.database)?)).await?
+    tokio::task::spawn_blocking(move || {
+        f(&mut if s.database.exists() {
+            Queue::open_existing(&s.database)?
+        } else {
+            Queue::open(&s.database)?
+        })
+    })
+    .await?
 }
 pub fn load_api(database: PathBuf, root: PathBuf, token_file: PathBuf) -> anyhow::Result<Api> {
     use anyhow::ensure;
@@ -88,7 +95,7 @@ async fn show(State(s): State<Api>, Path(id): Path<String>) -> Response {
     match db(s, move |q| Ok((q.get(&id)?,q.computed_digest(&id)?))).await {
         Ok((Some(j),digest)) => Json(
             json!({"computed_sha256":digest,"id":j.id,"state":j.state,"destination":j.destination,
-            "priority":j.priority,"expected_size":j.expected_size,"downloaded":j.downloaded,"attempts":j.attempts,"integrity":if j.sha256.is_some(){"expected_sha256"}else{"unverified_source"}}),
+            "priority":j.priority,"expected_size":j.expected_size,"downloaded":j.downloaded,"updated_at":j.updated_at,"engine":j.engine,"total_bytes":j.total_bytes,"bytes_per_second":j.bytes_per_second,"eta_seconds":j.total_bytes.zip(j.bytes_per_second).filter(|(_,r)|*r>0.0).map(|(n,r)|n.saturating_sub(j.downloaded).max(0) as f64/r),"attempts":j.attempts,"error":j.error,"integrity":if j.sha256.is_some(){"expected_sha256"}else{"unverified_source"}}),
         )
         .into_response(),
         Ok((None,_)) => reply(StatusCode::NOT_FOUND, json!({"error":"not found"})),
@@ -98,10 +105,33 @@ async fn show(State(s): State<Api>, Path(id): Path<String>) -> Response {
 async fn health() -> Json<Value> {
     Json(json!({"status":"ok","experimental":true}))
 }
-async fn list(State(s): State<Api>) -> Response {
-    match db(s,|q|q.list()).await{Ok(jobs)=>Json(jobs.into_iter().map(|j|json!({"id":j.id,"state":j.state,"destination":j.destination,"priority":j.priority,"expected_size":j.expected_size,"downloaded":j.downloaded,"attempts":j.attempts,"integrity":if j.sha256.is_some(){"expected_sha256"}else{"unverified_source"}})).collect::<Vec<_>>()).into_response(),Err(_)=>rejected()}
+#[derive(Deserialize)]
+struct Page {
+    limit: Option<u32>,
+    offset: Option<u32>,
 }
-async fn add(State(s): State<Api>, Json(mut j): Json<NewJob>) -> Response {
+async fn list(State(s): State<Api>, Query(page): Query<Page>) -> Response {
+    if page.limit.is_some_and(|n| !(1..=1000).contains(&n)) {
+        return reply(
+            StatusCode::BAD_REQUEST,
+            json!({"error":"invalid page size"}),
+        );
+    }
+    match db(s,move |q|if page.limit.is_some()||page.offset.is_some(){q.list_page(page.limit.unwrap_or(100),page.offset.unwrap_or(0))}else{q.list()}).await{Ok(jobs)=>Json(jobs.into_iter().map(|j|json!({"id":j.id,"state":j.state,"destination":j.destination,"priority":j.priority,"expected_size":j.expected_size,"downloaded":j.downloaded,"updated_at":j.updated_at,"engine":j.engine,"total_bytes":j.total_bytes,"bytes_per_second":j.bytes_per_second,"eta_seconds":j.total_bytes.zip(j.bytes_per_second).filter(|(_,r)|*r>0.0).map(|(n,r)|n.saturating_sub(j.downloaded).max(0) as f64/r),"attempts":j.attempts,"error":j.error,"integrity":if j.sha256.is_some(){"expected_sha256"}else{"unverified_source"}})).collect::<Vec<_>>()).into_response(),Err(_)=>rejected()}
+}
+#[derive(Deserialize)]
+struct AddRequest {
+    #[serde(flatten)]
+    job: NewJob,
+    #[serde(default = "default_engine")]
+    engine: String,
+}
+fn default_engine() -> String {
+    "http".into()
+}
+async fn add(State(s): State<Api>, Json(mut request): Json<AddRequest>) -> Response {
+    let engine = request.engine;
+    let j = &mut request.job;
     let name = &j.destination;
     let valid = !name.is_empty()
         && name.len() < 200
@@ -118,8 +148,19 @@ async fn add(State(s): State<Api>, Json(mut j): Json<NewJob>) -> Response {
         std::env::var("FETCHD_NETWORK_MODE").as_deref() == Ok("trusted-agent"),
     );
     let trusted = std::env::var("FETCHD_NETWORK_MODE").as_deref() == Ok("trusted-agent");
+    let browser = matches!(engine.as_str(), "webkit" | "chromium");
+    let browser_url = reqwest::Url::parse(&j.url).is_ok_and(|u| {
+        matches!(u.scheme(), "http" | "https")
+            && u.host_str().is_some()
+            && u.username().is_empty()
+            && u.password().is_none()
+    });
     if !valid
-        || !local
+        || !(if browser {
+            trusted && browser_url && !j.url.chars().any(char::is_control)
+        } else {
+            engine == "http" && local
+        })
         || !j
             .sha256
             .as_ref()
@@ -144,7 +185,7 @@ async fn add(State(s): State<Api>, Json(mut j): Json<NewJob>) -> Response {
         }
     }
     j.destination = dest.to_string_lossy().into_owned();
-    match db(s, move |q| q.add(&j)).await {
+    match db(s, move |q| q.add_engine(&request.job, &engine)).await {
         Ok(id) => reply(StatusCode::ACCEPTED, json!({"id":id})),
         Err(_) => rejected(),
     }

@@ -72,6 +72,7 @@ pub async fn run_scheduler(
 ) -> Result<SchedulerReport> {
     config.validate()?;
     let db = guard.database();
+    let queue = crate::queue::Queue::open(&db)?;
     let mut report = SchedulerReport::default();
     let mut workers = JoinSet::new();
     let mut governor = crate::resources::Governor::new(config.concurrency);
@@ -108,11 +109,14 @@ pub async fn run_scheduler(
             _=poll.tick()=> {
                 if recovery.as_ref().is_some_and(|task| task.is_finished()) && let Some(task) = recovery.take() { record_recovery(task.await, &mut report); }
                 if recovery.is_none() {
+                    let ready=queue.ready_count()?;
+                    if ready==0 {continue;}
                     let sample=if config.resources.adaptive {crate::resources::sample(db.parent().context("missing state directory")?).ok()}else{None};
                     let limit=governor.update(&config.resources,config.concurrency,sample);
                     let pressure=if config.resources.adaptive && config.resources.memory_guard {crate::resources::memory_pressure().ok()}else{None};
                     let limit=limit.min(governor.memory_limit(&config.resources,config.concurrency,pressure));
-                    while workers.len()<limit {
+                    let spawn=ready.min(limit.saturating_sub(workers.len()));
+                    for _ in 0..spawn {
                         let worker=Worker::new(db.clone(),config.lease_seconds,Duration::from_secs(config.transfer_timeout_seconds))?.with_max_attempts(config.max_attempts)?.with_segments(config.segment_parallel)?;
                         workers.spawn(async move { worker.run_once().await });
                     }
@@ -140,6 +144,13 @@ pub async fn run_scheduler(
     }
     if let Some(task) = recovery.take() {
         record_recovery(task.await, &mut report);
+    }
+    if report.aborted > 0 {
+        crate::queue::Queue::open(&db)?.expire_shutdown_leases()?;
+        record_recovery(
+            recovery_task(db.clone(), config.max_attempts).await,
+            &mut report,
+        );
     }
     drop(guard);
     Ok(report)

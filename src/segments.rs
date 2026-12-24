@@ -1,3 +1,4 @@
+use crate::transfer_error::TransferError;
 use anyhow::{Context, Result, ensure};
 use fs2::FileExt as LockExt;
 use futures_util::{StreamExt, stream};
@@ -34,6 +35,25 @@ pub fn ranges(size: u64, parallel: usize) -> Result<Vec<(u64, u64)>> {
     Ok((0..size)
         .step_by(usize::try_from(chunk)?)
         .map(|start| (start, start.saturating_add(chunk - 1).min(size - 1)))
+        .collect())
+}
+pub fn checkpoint_ranges(size: u64, parallel: usize) -> Result<Vec<(u64, u64)>> {
+    checkpoint_ranges_sized(size, parallel, 16 * 1024 * 1024)
+}
+pub fn checkpoint_ranges_sized(size: u64, parallel: usize, block: u64) -> Result<Vec<(u64, u64)>> {
+    let old = ranges(size, parallel)?;
+    ensure!(
+        [16, 32, 64, 128].contains(&(block / (1024 * 1024))) && block.is_multiple_of(1024 * 1024),
+        "invalid block size"
+    );
+    ensure!(size.div_ceil(block) <= 65536, "too many checkpoint blocks");
+    Ok(old
+        .into_iter()
+        .flat_map(|(a, b)| {
+            (a..=b)
+                .step_by(block as usize)
+                .map(move |start| (start, start.saturating_add(block - 1).min(b)))
+        })
         .collect())
 }
 pub async fn download(raw: &str, out: &Path, sha: &str, size: u64, parallel: usize) -> Result<()> {
@@ -103,10 +123,6 @@ pub async fn download_with_progress(
     );
     LockExt::try_lock_exclusive(&lock)?;
     ensure!(!dst.exists(), "destination exists");
-    ensure!(
-        fs2::available_space(&parent)? >= size.saturating_add(1024 * 1024 * 1024),
-        "insufficient disk space"
-    );
     let mut tempname = dst.as_os_str().to_os_string();
     tempname.push(".segments.part");
     let temp = std::path::PathBuf::from(tempname);
@@ -125,12 +141,12 @@ pub async fn download_with_progress(
                 && mm.nlink() == 1
                 && mm.uid() == m.uid()
                 && mm.mode() & 0o077 == 0
-                && mm.len() <= 65536,
+                && mm.len() <= 8388608,
             "unsafe checkpoint"
         );
         let mut bytes = Vec::new();
-        mf.take(65537).read_to_end(&mut bytes)?;
-        ensure!(bytes.len() <= 65536, "checkpoint too large");
+        mf.take(8388609).read_to_end(&mut bytes)?;
+        ensure!(bytes.len() <= 8388608, "checkpoint too large");
         let map: crate::segment_map::SegmentMap = serde_json::from_slice(&bytes)?;
         map.validate()?;
         ensure!(
@@ -169,7 +185,7 @@ pub async fn download_with_progress(
     if map.digests.is_empty() {
         map.digests.resize(map.completed.len(), None);
     }
-    for (i, (a, b)) in ranges(size, parallel)?.into_iter().enumerate() {
+    for (i, (a, b)) in map.layout()?.into_iter().enumerate() {
         if map.completed[i]
             && map.digests[i]
                 .as_ref()
@@ -181,8 +197,29 @@ pub async fn download_with_progress(
     }
     save_map(&map_path, &map)?;
     let file = Arc::new(file);
+    if map.version == 1 {
+        let old = map.layout()?;
+        let mut next =
+            crate::segment_map::SegmentMap::new(raw.into(), sha.into(), size, map.parallel)?;
+        for (i, (a, b)) in next.layout()?.into_iter().enumerate() {
+            if old
+                .iter()
+                .enumerate()
+                .any(|(j, (x, y))| map.completed[j] && a >= *x && b <= *y)
+            {
+                next.completed[i] = true;
+                next.digests[i] = Some(segment_digest(&file, a, b)?);
+            }
+        }
+        map = next;
+        save_map(&map_path, &map)?;
+    }
     let ranges = map.remaining()?;
     let pending: u64 = ranges.iter().map(|(_, a, b)| b - a + 1).sum();
+    ensure!(
+        fs2::available_space(&parent)? >= pending.saturating_add(1024 * 1024 * 1024),
+        "insufficient disk space"
+    );
     progress.store(size - pending, std::sync::atomic::Ordering::Relaxed);
     let client = reqwest::Client::builder()
         .redirect(crate::credentials::redirect_policy())
@@ -204,14 +241,17 @@ pub async fn download_with_progress(
                         .send(),
                     gate,
                 )
-                .await??;
+                .await?
+                .map_err(|_| TransferError::Transport)?;
                 if r.status() == reqwest::StatusCode::OK {
                     return Err(RangeUnsupported.into());
                 }
-                ensure!(
-                    r.status() == reqwest::StatusCode::PARTIAL_CONTENT,
-                    "range unsupported"
-                );
+                if r.status() != reqwest::StatusCode::PARTIAL_CONTENT {
+                    anyhow::bail!(TransferError::from_response(
+                        r.status().as_u16(),
+                        r.headers()
+                    ));
+                }
                 ensure!(
                     r.headers()
                         .get("Content-Range")
@@ -226,32 +266,45 @@ pub async fn download_with_progress(
                     "invalid encoding"
                 );
                 let mut pos = start;
-                while let Some(chunk) = guarded(r.chunk(), gate).await?? {
+                let mut digest = Sha256::new();
+                let mut buffer = Vec::with_capacity(1024 * 1024);
+                let mut written = start;
+                while let Some(chunk) = guarded(r.chunk(), gate)
+                    .await?
+                    .map_err(|_| TransferError::Interrupted)?
+                {
                     gate(false)?;
                     let next = pos
                         .checked_add(chunk.len() as u64)
                         .context("segment overflow")?;
                     ensure!(next <= end + 1, "segment oversized");
-                    let f = file.clone();
-                    let at = pos;
-                    f.write_all_at(&chunk, at)?;
+                    digest.update(&chunk);
+                    buffer.extend_from_slice(&chunk);
+                    if buffer.len() >= 1024 * 1024 {
+                        file.write_all_at(&buffer, written)?;
+                        written += buffer.len() as u64;
+                        buffer.clear();
+                    }
                     progress.fetch_add(chunk.len() as u64, std::sync::atomic::Ordering::Relaxed);
                     pos = next;
                 }
-                ensure!(pos == end + 1, "segment incomplete");
-                Ok::<usize, anyhow::Error>(index)
+                if pos != end + 1 {
+                    return Err(TransferError::Incomplete.into());
+                }
+                file.write_all_at(&buffer, written)?;
+                Ok::<(usize, String), anyhow::Error>((index, hex::encode(digest.finalize())))
             }
         })
         .buffer_unordered(parallel);
     let mut first_error = None;
+    let mut batch = Vec::new();
     while let Some(result) = transfers.next().await {
         match result {
-            Ok(index) => {
-                file.sync_data()?;
-                let (a, b) = crate::segments::ranges(size, parallel)?[index];
-                map.digests[index] = Some(segment_digest(&file, a, b)?);
-                map.completed[index] = true;
-                save_map(&map_path, &map)?;
+            Ok((index, digest)) => {
+                batch.push((index, digest));
+                if batch.len() >= parallel.min(4) {
+                    commit_batch(&file, &map_path, &mut map, &mut batch).await?;
+                }
             }
             Err(e) => {
                 if e.is::<RangeUnsupported>() {
@@ -267,6 +320,7 @@ pub async fn download_with_progress(
             }
         }
     }
+    commit_batch(&file, &map_path, &mut map, &mut batch).await?;
     if let Some(e) = first_error {
         return Err(e);
     }
@@ -306,6 +360,24 @@ pub async fn download_with_progress(
     Ok(())
 }
 
+async fn commit_batch(
+    file: &Arc<std::fs::File>,
+    path: &Path,
+    map: &mut crate::segment_map::SegmentMap,
+    batch: &mut Vec<(usize, String)>,
+) -> Result<()> {
+    if batch.is_empty() {
+        return Ok(());
+    }
+    let f = file.clone();
+    tokio::task::spawn_blocking(move || f.sync_data()).await??;
+    for (i, digest) in batch.drain(..) {
+        map.digests[i] = Some(digest);
+        map.completed[i] = true;
+    }
+    save_map(path, map)?;
+    Ok(())
+}
 fn save_map(path: &Path, map: &crate::segment_map::SegmentMap) -> Result<()> {
     use std::io::Write;
     let parent = path.parent().context("missing checkpoint parent")?;

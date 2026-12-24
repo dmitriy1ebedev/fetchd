@@ -127,6 +127,7 @@ async fn main() -> Result<()> {
                 Row::new(
                     [
                         "state",
+                        "engine",
                         "destination",
                         "progress",
                         "speed",
@@ -135,12 +136,16 @@ async fn main() -> Result<()> {
                     ]
                     .map(|k| {
                         let bytes = j["downloaded"].as_u64().unwrap_or(0);
-                        let total = j["expected_size"].as_u64();
-                        let rate = j["id"]
-                            .as_str()
-                            .and_then(|id| rates.get(id))
-                            .copied()
-                            .unwrap_or(0.0);
+                        let total = j["total_bytes"]
+                            .as_u64()
+                            .or_else(|| j["expected_size"].as_u64());
+                        let rate = j["bytes_per_second"].as_f64().unwrap_or_else(|| {
+                            j["id"]
+                                .as_str()
+                                .and_then(|id| rates.get(id))
+                                .copied()
+                                .unwrap_or(0.0)
+                        });
                         if k == "progress" {
                             return Cell::from(match total {
                                 Some(n) if n > 0 => {
@@ -185,6 +190,7 @@ async fn main() -> Result<()> {
                 rows,
                 [
                     Constraint::Length(12),
+                    Constraint::Length(9),
                     Constraint::Min(15),
                     Constraint::Length(12),
                     Constraint::Length(12),
@@ -194,6 +200,7 @@ async fn main() -> Result<()> {
             )
             .header(Row::new([
                 "State",
+                "Engine",
                 "Destination",
                 "Progress",
                 "Speed",

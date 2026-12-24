@@ -1,0 +1,4 @@
+const parent=Number(process.env.FETCHD_PARENT_PID);if(Number.isSafeInteger(parent)&&parent>1){setInterval(()=>{if(process.ppid!==parent)process.exit(1);},250).unref();}
+import {download} from './browser.mjs';
+import {createInterface} from 'node:readline';
+try {const [out,format,mode]=process.argv.slice(2);if(!out||!['zip','binary'].includes(format))throw Error('usage');const rl=createInterface({input:process.stdin,crlfDelay:Infinity});const it=rl[Symbol.asyncIterator]();try{const raw=(await it.next()).value;const handoff=mode==='handoff'?async url=>{console.error(JSON.stringify({event:'handoff',url}));return (await it.next()).value==='accept';}:undefined;console.log(JSON.stringify(await download(raw,out,{zip:format==='zip',handoff})));}finally{rl.close();}}catch{console.error('Browser download failed; no destination published');process.exitCode=1;}

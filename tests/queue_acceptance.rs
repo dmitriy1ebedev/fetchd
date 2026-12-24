@@ -193,3 +193,29 @@ fn invalid_input() {
     j.destination = "relative/path".into();
     assert!(q.add(&j).is_err());
 }
+
+#[test]
+fn paginated_history_matches_legacy_order() {
+    let (_dir, mut q) = fixture();
+    for i in 0..27 {
+        q.add(&job(&format!("page-{i}"), i % 4)).unwrap();
+    }
+    let expected: Vec<_> = q.list().unwrap().into_iter().map(|j| j.id).collect();
+    let mut actual = Vec::new();
+    for offset in (0..35).step_by(7) {
+        actual.extend(q.list_page(7, offset).unwrap().into_iter().map(|j| j.id));
+    }
+    assert_eq!(actual, expected);
+    assert!(q.list_page(0, 0).is_err());
+    assert!(q.list_page(1001, 0).is_err());
+}
+#[test]
+fn idle_recovery_does_not_write_wal() {
+    let (dir, mut q) = fixture();
+    let wal = dir.path().join("queue.sqlite3-wal");
+    let before = std::fs::read(&wal).unwrap();
+    for _ in 0..100 {
+        assert_eq!(q.recover_expired().unwrap(), 0);
+    }
+    assert_eq!(std::fs::read(wal).unwrap(), before);
+}

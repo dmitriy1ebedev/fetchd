@@ -15,6 +15,15 @@ struct Cli {
 #[derive(Subcommand)]
 enum Command {
     Version,
+    /// Download through an explicitly installed browser adapter; URL is read from stdin.
+    Browser {
+        #[arg(long)]
+        out: PathBuf,
+        #[arg(long, default_value = "webkit", value_parser = ["webkit", "chromium"])]
+        engine: String,
+        #[arg(long, default_value = "zip", value_parser = ["zip", "binary"])]
+        format: String,
+    },
     Segmented {
         #[arg(long)]
         url: String,
@@ -97,6 +106,25 @@ async fn run() -> Result<()> {
     let cli = Cli::parse();
 
     match cli.command {
+        Command::Browser {
+            out,
+            engine,
+            format,
+        } => {
+            let home =
+                std::env::var_os("HOME").ok_or_else(|| anyhow::anyhow!("HOME unavailable"))?;
+            let root = PathBuf::from(home).join("AI-Server/fetchd/adapters");
+            let mut command = if engine == "webkit" {
+                std::process::Command::new(root.join("fetchd-webkit"))
+            } else {
+                let mut cmd = std::process::Command::new("node");
+                cmd.arg(root.join("browser/cli.mjs"));
+                cmd
+            };
+            let status = command.arg(out).arg(format).status()?;
+            anyhow::ensure!(status.success(), "browser adapter failed");
+        }
+
         Command::Segmented {
             url,
             out,
