@@ -1,0 +1,113 @@
+use fetchd_core::{
+    api::{load_api, router},
+    daemon::{DaemonConfig, DaemonGuard},
+    scheduler::run_scheduler,
+};
+use sha2::{Digest, Sha256};
+use std::{fs, os::unix::fs::PermissionsExt, time::Duration};
+use tokio::{
+    sync::watch,
+    time::{sleep, timeout},
+};
+#[tokio::test]
+async fn api_scheduler_download() {
+    let dir = tempfile::tempdir().unwrap();
+    fs::set_permissions(dir.path(), fs::Permissions::from_mode(0o700)).unwrap();
+    let root = dir.path().join("downloads");
+    fs::create_dir(&root).unwrap();
+    fs::set_permissions(&root, fs::Permissions::from_mode(0o700)).unwrap();
+    let token = "a".repeat(64);
+    let token_file = dir.path().join("token");
+    fs::write(&token_file, &token).unwrap();
+    fs::set_permissions(&token_file, fs::Permissions::from_mode(0o600)).unwrap();
+    let guard = DaemonGuard::acquire(dir.path()).unwrap();
+    let api = load_api(guard.database(), root.clone(), token_file).unwrap();
+    let fixture = tokio::net::TcpListener::bind("127.0.0.1:0").await.unwrap();
+    let fixture_addr = fixture.local_addr().unwrap();
+    let body = "unified daemon acceptance";
+    let fixture_task = tokio::spawn(async move {
+        axum::serve(
+            fixture,
+            axum::Router::new().route("/file", axum::routing::get(move || async move { body })),
+        )
+        .await
+        .unwrap();
+    });
+    let socket = tokio::net::TcpListener::bind("127.0.0.1:0").await.unwrap();
+    let base = format!("http://{}/api/v1", socket.local_addr().unwrap());
+    let api_task = tokio::spawn(async move {
+        axum::serve(socket, router(api)).await.unwrap();
+    });
+    let (tx, rx) = watch::channel(false);
+    let task = tokio::spawn(run_scheduler(
+        guard,
+        DaemonConfig {
+            concurrency: 2,
+            poll_millis: 100,
+            shutdown_timeout_seconds: 3,
+            transfer_timeout_seconds: 5,
+            ..Default::default()
+        },
+        rx,
+    ));
+    let client = reqwest::Client::builder()
+        .timeout(Duration::from_secs(5))
+        .build()
+        .unwrap();
+    assert_eq!(
+        client
+            .get(format!("{base}/health"))
+            .send()
+            .await
+            .unwrap()
+            .status(),
+        401
+    );
+    let payload = serde_json::json!({"url":format!("http://{fixture_addr}/file"),
+        "destination":"payload","sha256":hex::encode(Sha256::digest(body.as_bytes())),
+        "expected_size":body.len(),"priority":0,"idempotency_key":"unified-test"});
+    let response = client
+        .post(format!("{base}/jobs"))
+        .bearer_auth(&token)
+        .json(&payload)
+        .send()
+        .await
+        .unwrap();
+    assert_eq!(response.status(), 202);
+    let value: serde_json::Value = response.json().await.unwrap();
+    let id = value["id"].as_str().unwrap();
+    timeout(Duration::from_secs(15), async {
+        loop {
+            let job: serde_json::Value = client
+                .get(format!("{base}/jobs/{id}"))
+                .bearer_auth(&token)
+                .send()
+                .await
+                .unwrap()
+                .error_for_status()
+                .unwrap()
+                .json()
+                .await
+                .unwrap();
+            if job["state"] == "COMPLETED" {
+                break;
+            }
+            sleep(Duration::from_millis(100)).await;
+        }
+    })
+    .await
+    .unwrap();
+    assert_eq!(fs::read(root.join("payload")).unwrap(), body.as_bytes());
+    assert!(DaemonGuard::acquire(dir.path()).is_err());
+    tx.send(true).unwrap();
+    let report = timeout(Duration::from_secs(8), task)
+        .await
+        .unwrap()
+        .unwrap()
+        .unwrap();
+    assert_eq!(report.completed, 1);
+    assert_eq!(report.worker_errors, 0);
+    assert_eq!(report.aborted, 0);
+    api_task.abort();
+    fixture_task.abort();
+}

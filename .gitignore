@@ -1,0 +1,14 @@
+/target/
+*.bak
+*.bak-*
+*.sqlite3*
+*.part
+*.lock
+*.segments.json
+.env
+.env.*
+*token*
+*.pem
+*.key
+.DS_Store
+!Cargo.lock

@@ -1,0 +1,79 @@
+{
+  "platform": "macOS-27.3.1-arm64-arm-64bit",
+  "python": "3.9.6 (default, Nov 10 2026, 20:15:48) \n[Clang 21.0.0 (clang-2100.5.3.3)]",
+  "go": "go version go1.27.5 darwin/arm64",
+  "rows": [
+    {
+      "language": "Python",
+      "round": 1,
+      "seconds": 0.5547235420000001,
+      "MiB_s": 1845.9645615689408,
+      "peak_RSS_MiB": 22.296875,
+      "cpu_seconds": 0.49
+    },
+    {
+      "language": "Go",
+      "round": 1,
+      "seconds": 1.3918158330000003,
+      "MiB_s": 735.7295237781648,
+      "peak_RSS_MiB": 9.484375,
+      "cpu_seconds": 0.96
+    },
+    {
+      "language": "Rust",
+      "round": 1,
+      "seconds": 0.40798579199999985,
+      "MiB_s": 2509.8913248429994,
+      "peak_RSS_MiB": 9.65625,
+      "cpu_seconds": 0.5800000000000001
+    },
+    {
+      "language": "Go",
+      "round": 2,
+      "seconds": 0.9767345409999999,
+      "MiB_s": 1048.3913049205864,
+      "peak_RSS_MiB": 9.265625,
+      "cpu_seconds": 0.92
+    },
+    {
+      "language": "Rust",
+      "round": 2,
+      "seconds": 0.4098258329999993,
+      "MiB_s": 2498.6223843044118,
+      "peak_RSS_MiB": 9.734375,
+      "cpu_seconds": 0.5800000000000001
+    },
+    {
+      "language": "Python",
+      "round": 2,
+      "seconds": 0.5436829169999999,
+      "MiB_s": 1883.4507540725251,
+      "peak_RSS_MiB": 22.09375,
+      "cpu_seconds": 0.5
+    },
+    {
+      "language": "Rust",
+      "round": 3,
+      "seconds": 0.4100231249999995,
+      "MiB_s": 2497.4201150240033,
+      "peak_RSS_MiB": 11.75,
+      "cpu_seconds": 0.5800000000000001
+    },
+    {
+      "language": "Python",
+      "round": 3,
+      "seconds": 0.5407208749999999,
+      "MiB_s": 1893.768203419186,
+      "peak_RSS_MiB": 22.125,
+      "cpu_seconds": 0.5
+    },
+    {
+      "language": "Go",
+      "round": 3,
+      "seconds": 0.9689380000000014,
+      "MiB_s": 1056.827165412027,
+      "peak_RSS_MiB": 9.140625,
+      "cpu_seconds": 0.92
+    }
+  ]
+}

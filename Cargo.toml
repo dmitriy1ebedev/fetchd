@@ -1,0 +1,48 @@
+[package]
+name = "fetchd"
+autobins = true
+repository = "https://github.com/dmitriy1ebedev/fetchd"
+description = "Universal native Rust download engine"
+version = "0.1.1"
+edition = "2024"
+license = "Apache-2.0"
+
+[dependencies]
+anyhow = "1.0.105"
+axum = "0.8.9"
+clap = { version = "4.6.10", features = ["derive"] }
+crossterm = "0.29.0"
+fs2 = "0.4.3"
+futures-util = "0.3.34"
+hex = "0.4.3"
+ratatui = "0.30.2"
+reqwest = { version = "0.13.5", default-features = false, features = ["rustls", "http2", "stream", "json"] }
+rusqlite = { version = "0.44.0", features = ["bundled"] }
+rustix = { version = "1.1.7", features = ["fs", "process"] }
+serde = { version = "1.0.230", features = ["derive"] }
+serde_json = "1.0.157"
+sha2 = "0.11.3"
+subtle = "2.6.1"
+thiserror = "2.0.24"
+tokio = { version = "1.55.0", features = ["full"] }
+tower = { version = "0.5.3", features = ["util"] }
+tracing = "0.1.45"
+tracing-subscriber = { version = "0.3.24", features = ["env-filter"] }
+uuid = { version = "1.30.0", features = ["v4", "serde"] }
+
+[profile.release]
+opt-level = 3
+lto = "fat"
+codegen-units = 1
+strip = "symbols"
+panic = "unwind"
+
+[dev-dependencies]
+tempfile = "3.27.0"
+
+[lib]
+name = "fetchd_core"
+
+[[bin]]
+name = "fetch"
+path = "src/main.rs"
