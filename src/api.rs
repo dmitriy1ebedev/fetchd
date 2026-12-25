@@ -18,6 +18,18 @@ pub struct Api {
     pub root: PathBuf,
     pub token_hash: [u8; 32],
 }
+/// Constant-time Bearer verification against the API token hash.
+/// Shared by the native API and torrent HTTP auth layers.
+pub fn bearer_matches(headers: &axum::http::HeaderMap, token_hash: &[u8; 32]) -> bool {
+    headers
+        .get("authorization")
+        .and_then(|v| v.to_str().ok())
+        .and_then(|v| v.strip_prefix("Bearer "))
+        .is_some_and(|v| {
+            let h: [u8; 32] = Sha256::digest(v.as_bytes()).into();
+            bool::from(h.ct_eq(token_hash))
+        })
+}
 fn reply(code: StatusCode, value: Value) -> Response {
     (code, Json(value)).into_response()
 }
@@ -38,16 +50,7 @@ fn retry_at(j: &crate::queue::Job) -> Option<i64> {
     (j.state == "RETRY_WAIT" && j.updated_at > now).then_some(j.updated_at)
 }
 async fn auth(State(s): State<Api>, r: Request, n: Next) -> Response {
-    let valid = r
-        .headers()
-        .get("authorization")
-        .and_then(|v| v.to_str().ok())
-        .and_then(|v| v.strip_prefix("Bearer "))
-        .is_some_and(|v| {
-            let h: [u8; 32] = Sha256::digest(v.as_bytes()).into();
-            bool::from(h.ct_eq(&s.token_hash))
-        });
-    if !valid {
+    if !bearer_matches(r.headers(), &s.token_hash) {
         return reply(StatusCode::UNAUTHORIZED, json!({"error":"unauthorized"}));
     }
     n.run(r).await
@@ -65,7 +68,7 @@ async fn db<T: Send + 'static>(
     })
     .await?
 }
-pub fn load_api(database: PathBuf, root: PathBuf, token_file: PathBuf) -> anyhow::Result<Api> {
+pub fn load_token_hash(token_file: PathBuf) -> anyhow::Result<[u8; 32]> {
     use anyhow::ensure;
     use std::{
         fs::OpenOptions,
@@ -92,16 +95,26 @@ pub fn load_api(database: PathBuf, root: PathBuf, token_file: PathBuf) -> anyhow
         token.len() == 64 && token.bytes().all(|b| b.is_ascii_hexdigit()),
         "invalid token"
     );
+    Ok(Sha256::digest(token.as_bytes()).into())
+}
+
+pub fn private_root(root: PathBuf) -> anyhow::Result<PathBuf> {
+    use anyhow::ensure;
+    use std::os::unix::fs::MetadataExt;
     let root = std::fs::canonicalize(root)?;
     let m = std::fs::metadata(&root)?;
     ensure!(
         m.is_dir() && m.uid() == rustix::process::geteuid().as_raw() && m.mode() & 0o077 == 0,
         "download root must be private and user-owned"
     );
+    Ok(root)
+}
+
+pub fn load_api(database: PathBuf, root: PathBuf, token_file: PathBuf) -> anyhow::Result<Api> {
     Ok(Api {
         database,
-        root,
-        token_hash: Sha256::digest(token.as_bytes()).into(),
+        root: private_root(root)?,
+        token_hash: load_token_hash(token_file)?,
     })
 }
 async fn show(State(s): State<Api>, Path(id): Path<String>) -> Response {

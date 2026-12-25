@@ -88,8 +88,12 @@ async fn main() -> Result<()> {
         tokio::select! { _=term.recv()=>{},_=interrupt.recv()=>{} }
         let _ = tx.send(true);
     });
+    // Serve the native API only together with credentials; there is no
+    // unauthenticated fallback listener. The torrent router shares the same
+    // token hash so daemon admin routes are auth-protected before merging.
     let result = if let (Some(root), Some(token_file)) = (cli.root, cli.token_file) {
         let api = fetchd_core::api::load_api(guard.database(), root.clone(), token_file)?;
+        let token_hash = api.token_hash;
         let mut routes = fetchd_core::api::router_runtime(api, runtime);
         if let Some(torrent_root) = cli.torrent_root {
             ensure!(torrent_root.is_absolute(), "torrent root must be absolute");
@@ -115,7 +119,10 @@ async fn main() -> Result<()> {
             );
             let core =
                 std::sync::Arc::new(fetchd_core::torrent::TorrentCore::new(canonical).await?);
-            routes = routes.merge(fetchd_core::torrent_http::router(core));
+            routes = routes.merge(fetchd_core::torrent_http::router_with_auth(
+                core,
+                fetchd_core::torrent_http::TorrentAuth { token_hash },
+            ));
         }
 
         let socket =

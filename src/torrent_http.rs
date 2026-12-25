@@ -4,6 +4,7 @@ use axum::{
     body::Body,
     extract::{Path, Query, State},
     http::{HeaderMap, StatusCode},
+    middleware::{self, Next},
     response::{IntoResponse, Response},
     routing::{get, post},
 };
@@ -17,8 +18,28 @@ use tokio::{
 };
 #[derive(Clone)]
 struct Media {
+    auth: Option<TorrentAuth>,
     core: Arc<TorrentCore>,
     entries: Arc<RwLock<HashMap<String, Arc<ManagedTorrent>>>>,
+}
+/// Bearer token hash protecting the torrent admin routes and magnet
+/// side effects. Constant-time comparison shared with the native API auth.
+#[derive(Clone)]
+pub struct TorrentAuth {
+    pub token_hash: [u8; 32],
+}
+async fn torrent_auth(
+    State(s): State<Option<TorrentAuth>>,
+    r: axum::extract::Request,
+    n: Next,
+) -> Response {
+    if !s
+        .as_ref()
+        .is_some_and(|a| crate::api::bearer_matches(r.headers(), &a.token_hash))
+    {
+        return error(StatusCode::UNAUTHORIZED, "unauthorized");
+    }
+    n.run(r).await
 }
 #[derive(Deserialize)]
 struct Request {
@@ -242,6 +263,13 @@ async fn play(
 ) -> Response {
     serve(s, hash, id, headers).await
 }
+fn admin_media(core: Arc<TorrentCore>, auth: Option<TorrentAuth>) -> Media {
+    Media {
+        auth,
+        core,
+        entries: Default::default(),
+    }
+}
 async fn stream(
     State(s): State<Media>,
     Query(q): Query<HashMap<String, String>>,
@@ -251,6 +279,15 @@ async fn stream(
         return StatusCode::BAD_REQUEST.into_response();
     };
     if hash.starts_with("magnet:?") {
+        // Magnet registration is a side effect: require valid credentials
+        // before add_magnet runs. Fail closed when no auth state exists.
+        if !s
+            .auth
+            .as_ref()
+            .is_some_and(|a| crate::api::bearer_matches(&headers, &a.token_hash))
+        {
+            return error(StatusCode::UNAUTHORIZED, "unauthorized");
+        }
         match tokio::time::timeout(Duration::from_secs(30), s.core.add_magnet(&hash)).await {
             Ok(Ok(h)) => {
                 hash = h.info_hash().as_string();
@@ -276,21 +313,39 @@ async fn stream(
     let id = q.get("index").and_then(|v| v.parse().ok()).unwrap_or(1);
     serve(s, hash, id, headers).await
 }
-pub fn router(core: Arc<TorrentCore>) -> Router {
+/// Shared full routing: playback stays anonymous, admin routes and magnet
+/// side effects are protected by the token auth layer. Callers pass the
+/// resulting Router to `axum::serve` or merge it into the daemon API.
+/// Auth is applied per admin route as a layer, so it runs before any body
+/// extraction while keeping the original top-level paths.
+fn full_routes(core: Arc<TorrentCore>, auth: Option<TorrentAuth>) -> Router {
+    let media = admin_media(core, auth.clone());
     Router::new()
         .route("/echo", get(|| async { "fetchd-experimental" }))
-        .route("/torrents", post(torrents))
+        .route(
+            "/torrents",
+            post(torrents).layer(middleware::from_fn_with_state(auth.clone(), torrent_auth)),
+        )
         .route(
             "/torrent/upload",
-            post(upload).layer(axum::extract::DefaultBodyLimit::max(9 * 1024 * 1024)),
+            post(upload)
+                .layer(axum::extract::DefaultBodyLimit::max(9 * 1024 * 1024))
+                .layer(middleware::from_fn_with_state(auth, torrent_auth)),
         )
         .route("/play/{hash}/{id}", get(play))
         .route("/stream", get(stream))
         .route("/stream/{*fname}", get(stream))
-        .with_state(Media {
-            core,
-            entries: Default::default(),
-        })
+        .with_state(media)
+}
+/// Token-state constructor for callers that hold a token hash
+/// (daemon merge, standalone binaries). Same routing as `router()`.
+pub fn router_with_auth(core: Arc<TorrentCore>, auth: TorrentAuth) -> Router {
+    full_routes(core, Some(auth))
+}
+/// Backwards-compatible constructor for tests without auth state.
+/// Admin routes and magnet side effects fail closed with 401.
+pub fn router(core: Arc<TorrentCore>) -> Router {
+    full_routes(core, None)
 }
 
 #[cfg(test)]
@@ -388,6 +443,7 @@ mod native_acceptance {
             let hash = h.info_hash().as_string();
             let core = Arc::new(TorrentCore::new(client.path().join("unused-core")).await?);
             let state = Media {
+                auth: None,
                 core,
                 entries: Arc::new(RwLock::new(HashMap::from([(hash.clone(), h.clone())]))),
             };
@@ -484,7 +540,8 @@ mod multipart_tcp_acceptance {
             sh.wait_until_completed().await?;
             let peer=server.listen_addr().unwrap();
             let core = Arc::new(TorrentCore::new(client.path().into()).await?.with_test_peers(vec![peer]));
-            let app=router(core.clone());
+            let token = "a".repeat(64);
+            let app=router_with_auth(core.clone(), TorrentAuth { token_hash: Sha256::digest(token.as_bytes()).into() });
             let listener=tokio::net::TcpListener::bind("127.0.0.1:0").await?;
             let base=format!("http://{}",listener.local_addr()?);
             let task=tokio::spawn(async move{axum::serve(listener,app).await});
@@ -494,6 +551,7 @@ mod multipart_tcp_acceptance {
             body.extend(meta.clone());
             body.extend(format!("\r\n--{boundary}--\r\n").as_bytes());
             let response=http.post(format!("{base}/torrent/upload"))
+                .bearer_auth(&token)
                 .header("content-type",format!("multipart/form-data; boundary={boundary}"))
                 .body(body).send().await?;
             let code=response.status();
@@ -539,11 +597,11 @@ mod multipart_tcp_acceptance {
             assert_eq!(response.status().as_u16(),200);
             assert_eq!(response.headers()["content-length"].to_str()?.parse::<usize>()?,original.len());
             println!("HEAD=PASS");
-            let response=http.post(format!("{base}/torrents")).json(&json!({"action":"get","hash":hash})).send().await?;
+            let response=http.post(format!("{base}/torrents")).bearer_auth(&token).json(&json!({"action":"get","hash":hash})).send().await?;
             let stats:Value=response.json().await?;
             assert!(stats.get("download_speed").is_some() && stats.get("upload_speed").is_some());
             println!("STATS=PASS");
-            let response=http.post(format!("{base}/torrents")).json(&json!({"action":"rem","hash":hash})).send().await?;
+            let response=http.post(format!("{base}/torrents")).bearer_auth(&token).json(&json!({"action":"rem","hash":hash})).send().await?;
             assert_eq!(response.status().as_u16(),200);
             assert_eq!(std::fs::read(client.path().join("fixture.bin"))?,original);
             println!("SAFE_REMOVE=PASS");
