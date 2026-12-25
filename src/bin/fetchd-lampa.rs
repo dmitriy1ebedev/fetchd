@@ -1,5 +1,5 @@
-use std::sync::Arc;
 use fetchd_core::torrent::TorrentCore;
+use std::sync::Arc;
 
 #[tokio::main]
 async fn main() -> anyhow::Result<()> {
