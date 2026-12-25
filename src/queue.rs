@@ -678,7 +678,6 @@ impl Queue {
         let changed = self.conn.execute(
             "UPDATE jobs
              SET state=CASE
-                     WHEN EXISTS (SELECT 1 FROM job_control WHERE job_id=jobs.id AND action='cancel') THEN 'CANCELLED'
                      WHEN EXISTS (SELECT 1 FROM job_control WHERE job_id=jobs.id AND action='pause') THEN 'PAUSED'
                      WHEN attempts>=?2 THEN 'FAILED'
                      ELSE 'QUEUED'
@@ -693,6 +692,7 @@ impl Queue {
                  updated_at=unixepoch()
              WHERE id=?1
                AND state='RECOVERING'
+               AND NOT EXISTS (SELECT 1 FROM job_control WHERE job_id=jobs.id AND action='cancel')
                AND NOT EXISTS (
                    SELECT 1 FROM worker_leases
                    WHERE job_id=jobs.id
@@ -705,6 +705,34 @@ impl Queue {
 }
 
 impl Queue {
+    pub(crate) fn fail_recovered(&self, id: &str, reason: &str) -> Result<bool> {
+        let n = self.conn.execute(
+            "UPDATE jobs SET state='FAILED',worker=NULL,error=?2,updated_at=unixepoch()
+             WHERE id=?1 AND state='RECOVERING'
+             AND NOT EXISTS (SELECT 1 FROM worker_leases WHERE job_id=jobs.id)
+             AND NOT EXISTS (SELECT 1 FROM job_control WHERE job_id=jobs.id AND action='cancel')",
+            params![id, reason],
+        )?;
+        Ok(n == 1)
+    }
+
+    pub(crate) fn cancel_recovered(&self, id: &str) -> Result<bool> {
+        let tx = rusqlite::Transaction::new_unchecked(&self.conn, TransactionBehavior::Immediate)?;
+        let n = tx.execute(
+            "UPDATE jobs SET state='CANCELLED',worker=NULL,downloaded=0,error=NULL,
+             updated_at=unixepoch() WHERE id=?1 AND state='RECOVERING'
+             AND NOT EXISTS (SELECT 1 FROM worker_leases WHERE job_id=jobs.id)
+             AND EXISTS (SELECT 1 FROM job_control WHERE job_id=jobs.id AND action='cancel')",
+            [id],
+        )?;
+        if n == 1 {
+            tx.execute("DELETE FROM job_control WHERE job_id=?1", [id])?;
+            tx.execute("DELETE FROM job_rates WHERE job_id=?1", [id])?;
+        }
+        tx.commit()?;
+        Ok(n == 1)
+    }
+
     pub(crate) fn complete_recovered(&self, id: &str, size: i64) -> Result<bool> {
         ensure!(size >= 0, "invalid recovered size");
         let changed = self.conn.execute(
@@ -713,6 +741,7 @@ impl Queue {
              WHERE id=?1 AND state='RECOVERING'
              AND (sha256 IS NOT NULL OR EXISTS(SELECT 1 FROM job_digests WHERE job_id=jobs.id))
              AND (expected_size IS NULL OR expected_size=?2)
+             AND NOT EXISTS (SELECT 1 FROM job_control WHERE job_id=jobs.id AND action='cancel')
              AND NOT EXISTS (SELECT 1 FROM worker_leases WHERE job_id=jobs.id)",
             params![id, size],
         )?;
@@ -733,6 +762,15 @@ impl Queue {
             }
         }
         if action == "cancel" {
+            let n = self.conn.execute(
+                "INSERT INTO job_control(job_id,action)
+                 SELECT id,'cancel' FROM jobs WHERE id=?1 AND state='RECOVERING'
+                 ON CONFLICT(job_id) DO UPDATE SET action='cancel'",
+                [id],
+            )?;
+            if n == 1 {
+                return Ok(true);
+            }
             return self.cancel_idle(id, false);
         }
         let n=match action {
@@ -886,5 +924,53 @@ impl Queue {
         tx.execute("DELETE FROM job_rates WHERE job_id=?1", [id])?;
         tx.commit()?;
         Ok(true)
+    }
+}
+
+#[cfg(test)]
+mod recovery_cancel_fencing_regression {
+    use crate::queue::{NewJob, Queue};
+
+    use tempfile::TempDir;
+
+    fn fixture() -> (TempDir, Queue, String) {
+        let dir = tempfile::tempdir().unwrap();
+
+        let mut q = Queue::open(&dir.path().join("queue.sqlite3")).unwrap();
+
+        let id = q
+            .add(&NewJob {
+                url: "https://example.com/test".into(),
+                destination: dir.path().join("payload").to_string_lossy().into_owned(),
+                sha256: Some("a".repeat(64)),
+                expected_size: Some(1000),
+                priority: 0,
+                idempotency_key: "lease-test".into(),
+            })
+            .unwrap();
+
+        (dir, q, id)
+    }
+
+    #[test]
+    fn pending_cancel_cannot_bypass_recovery_cleanup() {
+        let (_dir, mut q, id) = fixture();
+        q.claim_leased(60).unwrap().unwrap();
+        q.conn
+            .execute(
+                "UPDATE worker_leases SET expires_at=unixepoch()-1 WHERE job_id=?1",
+                [&id],
+            )
+            .unwrap();
+        assert_eq!(q.recover_expired().unwrap(), 1);
+        assert!(q.control(&id, "cancel", None).unwrap());
+        assert!(!q.requeue_recovered(&id, 3).unwrap());
+        assert_eq!(q.get(&id).unwrap().unwrap().state, "RECOVERING");
+        assert_eq!(q.requested_control(&id).unwrap().as_deref(), Some("cancel"));
+        assert!(!q.fail_recovered(&id, "test failure").unwrap());
+        assert!(!q.complete_recovered(&id, 0).unwrap());
+        assert!(q.cancel_recovered(&id).unwrap());
+        assert_eq!(q.get(&id).unwrap().unwrap().state, "CANCELLED");
+        assert!(q.requested_control(&id).unwrap().is_none());
     }
 }

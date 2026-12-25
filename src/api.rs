@@ -250,10 +250,112 @@ async fn control(State(s): State<Api>, Path(id): Path<String>, Json(c): Json<Con
         _ => rejected(),
     }
 }
+
+async fn metrics(State(s): State<Api>) -> Response {
+    match tokio::task::spawn_blocking(move || {
+        json!({
+            "schema_version": 1,
+            "version": env!("CARGO_PKG_VERSION"),
+            "scope": "daemon_process",
+            "system": crate::resources::resource_snapshot(&s.root),
+            "process": crate::resources::process_snapshot(),
+        })
+    })
+    .await
+    {
+        Ok(value) => reply(StatusCode::OK, value),
+        Err(_) => reply(
+            StatusCode::INTERNAL_SERVER_ERROR,
+            json!({"error":"metrics unavailable"}),
+        ),
+    }
+}
+
+async fn doctor(State(s): State<Api>) -> Response {
+    match tokio::task::spawn_blocking(move || {
+        let system = crate::resources::resource_snapshot(&s.root);
+        let process = crate::resources::process_snapshot();
+        let queue_ok = crate::queue::Queue::open_existing(&s.database)
+            .and_then(|q| q.status_counts()).is_ok();
+        let checks = vec![
+            json!({"name":"queue_database","status":if queue_ok {"pass"} else {"fail"}}),
+            json!({"name":"download_root","status":if s.root.is_dir() {"pass"} else {"fail"}}),
+            json!({"name":"disk_space","status":match system.free_bytes {
+                Some(n) if n > 0 => "pass", Some(_) => "fail", None => "unknown"}}),
+            json!({"name":"memory_pressure","status":match system.memory_pressure {
+                Some("normal") => "pass", Some("warning") => "warning",
+                Some("critical") => "fail", _ => "unknown"}}),
+            json!({"name":"system_telemetry","status":if system.unavailable.is_empty() {"pass"} else {"unknown"}}),
+            json!({"name":"process_telemetry","status":if process.unavailable.is_empty() {"pass"} else {"unknown"}}),
+        ];
+        let overall = if checks.iter().any(|c| c["status"] == "fail") {
+            "fail"
+        } else if checks.iter().any(|c| c["status"] != "pass") {
+            "degraded"
+        } else { "pass" };
+        json!({"schema_version":1,"version":env!("CARGO_PKG_VERSION"),
+            "scope":"daemon_process","overall":overall,"checks":checks,
+            "system":system,"process":process})
+    }).await {
+        Ok(value) => reply(StatusCode::OK,value),
+        Err(_) => reply(StatusCode::INTERNAL_SERVER_ERROR,json!({"error":"diagnostics unavailable"})),
+    }
+}
+
+#[derive(Clone)]
+pub struct RuntimeConfig {
+    pub path: Option<PathBuf>,
+    pub reload: tokio::sync::watch::Sender<Option<(crate::daemon::DaemonConfig, String)>>,
+    pub active: tokio::sync::watch::Receiver<String>,
+}
+async fn active_config(axum::Extension(runtime): axum::Extension<RuntimeConfig>) -> Response {
+    let active = runtime.active.borrow().clone();
+    let requested = runtime.reload.borrow().as_ref().map(|(_, r)| r.clone());
+    reply(
+        StatusCode::OK,
+        json!({"schema_version":1,"active_revision":active,"requested_revision":requested,"pending":requested.as_ref().is_some_and(|r|r!=&active)}),
+    )
+}
+async fn reload_config(axum::Extension(runtime): axum::Extension<RuntimeConfig>) -> Response {
+    let Some(path) = runtime.path else {
+        return rejected();
+    };
+    match tokio::task::spawn_blocking(move || crate::native_config::load_runtime(&path)).await {
+        Ok(Ok(update)) => {
+            let revision = update.1.clone();
+            if runtime.reload.send(Some(update)).is_err() {
+                return rejected();
+            }
+            reply(
+                StatusCode::ACCEPTED,
+                json!({"schema_version":1,"requested_revision":revision,"accepted":true}),
+            )
+        }
+        _ => reply(
+            StatusCode::BAD_REQUEST,
+            json!({"error":"invalid or unsafe configuration"}),
+        ),
+    }
+}
+pub fn router_runtime(s: Api, runtime: RuntimeConfig) -> Router {
+    router_inner(s, Some(runtime))
+}
 pub fn router(s: Api) -> Router {
-    Router::new()
+    router_inner(s, None)
+}
+fn router_inner(s: Api, runtime: Option<RuntimeConfig>) -> Router {
+    let mut routes = Router::new();
+    if let Some(runtime) = runtime {
+        routes = routes
+            .route("/api/v1/config/active", get(active_config))
+            .route("/api/v1/config/reload", axum::routing::post(reload_config))
+            .layer(axum::Extension(runtime));
+    }
+    routes
         .route("/api/v1/health", get(health))
         .route("/api/v1/status", get(status))
+        .route("/api/v1/metrics", get(metrics))
+        .route("/api/v1/doctor", get(doctor))
         .route("/api/v1/jobs", get(list).post(add))
         .route("/api/v1/jobs/{id}", get(show))
         .route("/api/v1/jobs/{id}/control", axum::routing::post(control))
@@ -270,4 +372,47 @@ pub fn allowed_source(raw: &str, trusted_agent: bool) -> bool {
         return true;
     }
     u.scheme() == "http" && u.host_str() == Some("127.0.0.1") && u.port().is_some()
+}
+
+#[cfg(test)]
+mod native_metrics_tests {
+    use super::*;
+
+    #[tokio::test]
+    async fn metrics_authorization_and_schema() -> anyhow::Result<()> {
+        let dir = tempfile::tempdir()?;
+        let token = "isolated-metrics-test-token";
+        let state = Api {
+            database: dir.path().join("unused.db"),
+            root: dir.path().to_path_buf(),
+            token_hash: Sha256::digest(token.as_bytes()).into(),
+        };
+        let listener = tokio::net::TcpListener::bind("127.0.0.1:0").await?;
+        let address = listener.local_addr()?;
+        let server = tokio::spawn(async move { axum::serve(listener, router(state)).await });
+        let client = reqwest::Client::builder()
+            .no_proxy()
+            .timeout(std::time::Duration::from_secs(5))
+            .build()?;
+        let url = format!("http://{address}/api/v1/metrics");
+        let missing = client.get(&url).send().await?;
+        assert!(matches!(missing.status().as_u16(), 401 | 403));
+        let wrong = client.get(&url).bearer_auth("wrong").send().await?;
+        assert!(matches!(wrong.status().as_u16(), 401 | 403));
+        let response = client.get(&url).bearer_auth(token).send().await?;
+        assert_eq!(response.status().as_u16(), 200);
+        let value: Value = response.json().await?;
+        assert_eq!(value["schema_version"], 1);
+        assert_eq!(value["scope"], "daemon_process");
+        assert_eq!(value["process"]["pid"], std::process::id());
+        assert!(value["system"]["free_bytes"].is_number());
+        assert!(value["process"]["peak_rss_bytes"].is_number());
+        assert!(value.get("token_hash").is_none());
+        assert!(value.get("root").is_none());
+        assert!(value.get("database").is_none());
+        assert!(!value.to_string().contains(token));
+        assert_eq!(std::fs::read_dir(dir.path())?.count(), 0);
+        server.abort();
+        Ok(())
+    }
 }

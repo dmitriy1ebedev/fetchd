@@ -1,0 +1,109 @@
+use fetchd_core::{
+    daemon::{DaemonConfig, DaemonGuard},
+    queue::{NewJob, Queue},
+    scheduler::run_scheduler_reloadable,
+};
+use sha2::{Digest, Sha256};
+use std::{os::unix::fs::PermissionsExt, sync::Arc, time::Duration};
+use tokio::{
+    io::{AsyncReadExt, AsyncWriteExt},
+    net::TcpListener,
+    sync::{Semaphore, watch},
+    time::{sleep, timeout},
+};
+
+#[tokio::test]
+async fn reload_preserves_active_transfer() {
+    timeout(Duration::from_secs(45),async {
+        let d=tempfile::tempdir().unwrap();
+        let root=d.path().canonicalize().unwrap();
+        std::fs::set_permissions(&root,std::fs::Permissions::from_mode(0o700)).unwrap();
+        let state=root.join("state");
+        std::fs::create_dir(&state).unwrap();
+        std::fs::set_permissions(&state,std::fs::Permissions::from_mode(0o700)).unwrap();
+        let guard=DaemonGuard::acquire(&state).unwrap();
+        let db=guard.database();
+        let mut q=Queue::open(&db).unwrap();
+        let listener=TcpListener::bind("127.0.0.1:0").await.unwrap();
+        let addr=listener.local_addr().unwrap();
+        let body=Arc::new(vec![42u8;1024*1024]);
+        let gate=Arc::new(Semaphore::new(0));
+        let started=Arc::new(Semaphore::new(0));
+        let (data,release,entered)=(body.clone(),gate.clone(),started.clone());
+        let server=tokio::spawn(async move {
+            loop {
+                let (mut socket,_)=listener.accept().await.unwrap();
+                let (data,release,entered)=(data.clone(),release.clone(),entered.clone());
+                tokio::spawn(async move {
+                    let mut header=Vec::new();
+                    let mut byte=[0];
+                    while !header.ends_with(b"\r\n\r\n"){
+                        if socket.read_exact(&mut byte).await.is_err(){return;}
+                        header.push(byte[0]);
+                        if header.len()>16384{return;}
+                    }
+                    let request=String::from_utf8_lossy(&header);
+                    let first=request.starts_with("GET /first ");
+                    let head=request.starts_with("HEAD ");
+                    socket.write_all(format!("HTTP/1.1 200 OK\r\nContent-Length: {}\r\nConnection: close\r\n\r\n",data.len()).as_bytes()).await.unwrap();
+                    if head{return;}
+                    if first{
+                        entered.add_permits(1);
+                        release.acquire().await.unwrap().forget();
+                    }
+                    socket.write_all(&data).await.unwrap();
+                });
+            }
+        });
+        let add=|q:&mut Queue,key:&str|{
+            q.add(&NewJob{
+                url:format!("http://{addr}/{key}"),
+                destination:root.join(key).to_string_lossy().into_owned(),
+                sha256:Some(hex::encode(Sha256::digest(body.as_slice()))),
+                expected_size:Some(body.len() as i64),
+                priority:0,
+                idempotency_key:key.into(),
+            }).unwrap()
+        };
+        let first=add(&mut q,"first");
+        let config=DaemonConfig{concurrency:1,poll_millis:100,..Default::default()};
+        let (stop,shutdown)=watch::channel(false);
+        let (reload,updates)=watch::channel(None);
+        let task=tokio::spawn(run_scheduler_reloadable(guard,config.clone(),shutdown,updates));
+        started.acquire().await.unwrap().forget();
+        assert_ne!(q.get(&first).unwrap().unwrap().state,"COMPLETED");
+        let mut candidate=config.clone();
+        candidate.concurrency=4;
+        reload.send(Some((candidate,"revision-a".into()))).unwrap();
+        sleep(Duration::from_millis(300)).await;
+        let second=add(&mut q,"second");
+        let third=add(&mut q,"third");
+        let second_state=q.get(&second).unwrap().unwrap().state;
+        let third_state=q.get(&third).unwrap().unwrap().state;
+        let mut latest=config;
+        latest.concurrency=2;
+        reload.send(Some((latest,"revision-b".into()))).unwrap();
+        sleep(Duration::from_millis(500)).await;
+        assert_eq!(q.get(&second).unwrap().unwrap().state,second_state);
+        assert_eq!(q.get(&third).unwrap().unwrap().state,third_state);
+        for id in [&second,&third]{
+            assert_eq!(q.get(id).unwrap().unwrap().downloaded,0);
+        }
+        assert!(!root.join("second").exists());
+        assert!(!root.join("third").exists());
+        gate.add_permits(1);
+        loop{
+            if [&first,&second,&third].iter().all(|id|q.get(id).unwrap().unwrap().state=="COMPLETED"){break;}
+            sleep(Duration::from_millis(100)).await;
+        }
+        for key in ["first","second","third"]{
+            assert_eq!(std::fs::read(root.join(key)).unwrap(),*body);
+        }
+        stop.send(true).unwrap();
+        let report=task.await.unwrap().unwrap();
+        assert_eq!(report.completed,3);
+        assert_eq!(report.aborted,0);
+        assert_eq!(report.worker_errors,0);
+        server.abort();
+    }).await.expect("reload acceptance deadline");
+}

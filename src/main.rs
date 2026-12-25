@@ -14,6 +14,40 @@ struct Cli {
 
 #[derive(Subcommand)]
 enum Command {
+    Config {
+        #[command(subcommand)]
+        action: ConfigAction,
+    },
+
+    /// Read-only diagnostics of the local daemon.
+    Doctor {
+        #[arg(long, default_value_t = 8765)]
+        port: u16,
+        #[arg(long)]
+        token_file: std::path::PathBuf,
+        #[arg(long)]
+        json: bool,
+    },
+
+    /// Read resource telemetry from the local fetchd daemon.
+    Metrics {
+        #[arg(long, default_value_t = 8765)]
+        port: u16,
+        #[arg(long)]
+        token_file: std::path::PathBuf,
+        #[arg(long)]
+        json: bool,
+    },
+    /// Read status from the local fetchd daemon.
+    Status {
+        #[arg(long, default_value_t = 8765)]
+        port: u16,
+        #[arg(long)]
+        token_file: std::path::PathBuf,
+        #[arg(long)]
+        json: bool,
+    },
+
     Version,
     /// Download through an explicitly installed browser adapter; URL is read from stdin.
     Browser {
@@ -102,6 +136,53 @@ enum Command {
     },
 }
 
+#[derive(Subcommand)]
+enum ConfigAction {
+    Active {
+        #[arg(long, default_value_t = 8765)]
+        port: u16,
+        #[arg(long)]
+        token_file: PathBuf,
+    },
+    Reload {
+        #[arg(long, default_value_t = 8765)]
+        port: u16,
+        #[arg(long)]
+        token_file: PathBuf,
+    },
+    History {
+        #[arg(long)]
+        file: std::path::PathBuf,
+    },
+    Rollback {
+        #[arg(long)]
+        file: std::path::PathBuf,
+        #[arg(long)]
+        id: String,
+        #[arg(long)]
+        expect_revision: String,
+    },
+
+    Show {
+        #[arg(long)]
+        file: std::path::PathBuf,
+    },
+    Validate {
+        #[arg(long)]
+        file: std::path::PathBuf,
+    },
+    Schema,
+    Set {
+        #[arg(long)]
+        file: std::path::PathBuf,
+        #[arg(long)]
+        key: String,
+        #[arg(long)]
+        value: String,
+        #[arg(long)]
+        expect_revision: String,
+    },
+}
 async fn run() -> Result<()> {
     let cli = Cli::parse();
 
@@ -152,6 +233,60 @@ async fn run() -> Result<()> {
             if !check {
                 m.run(root, parallel, retries).await?;
             }
+        }
+
+        Command::Metrics {
+            port,
+            token_file,
+            json,
+        } => {
+            native_control_request(port, &token_file, "metrics", json).await?;
+        }
+        Command::Status {
+            port,
+            token_file,
+            json,
+        } => {
+            native_control_request(port, &token_file, "status", json).await?;
+        }
+
+        Command::Doctor {
+            port,
+            token_file,
+            json,
+        } => {
+            native_control_request(port, &token_file, "doctor", json).await?;
+        }
+
+        Command::Config { action } => {
+            use fetchd_core::native_config as nc;
+            let value = match action {
+                ConfigAction::Active { port, token_file } => {
+                    native_control_request(port, &token_file, "config/active", true).await?;
+                    return Ok(());
+                }
+                ConfigAction::Reload { port, token_file } => {
+                    native_control_request(port, &token_file, "config/reload", true).await?;
+                    return Ok(());
+                }
+                ConfigAction::Show { file } => nc::show(&file)?,
+                ConfigAction::Validate { file } => nc::validate(&file)?,
+                ConfigAction::Schema => nc::schema(),
+                ConfigAction::History { file } => nc::history(&file)?,
+                ConfigAction::Rollback {
+                    file,
+                    id,
+                    expect_revision,
+                } => nc::rollback(&file, &id, &expect_revision)?,
+
+                ConfigAction::Set {
+                    file,
+                    key,
+                    value,
+                    expect_revision,
+                } => nc::set(&file, &key, serde_json::from_str(&value)?, &expect_revision)?,
+            };
+            println!("{}", serde_json::to_string(&value)?);
         }
         Command::Version => {
             println!("fetchd Rust {VERSION}");
@@ -210,10 +345,16 @@ async fn run() -> Result<()> {
 async fn main() {
     match run().await {
         Ok(()) => {
-            if std::env::args().nth(1).as_deref() != Some("metadata") {
+            if !matches!(
+                std::env::args().nth(1).as_deref(),
+                Some("metadata" | "metrics" | "status" | "doctor" | "config")
+            ) {
                 println!("=== RESULT: PASS ===");
             }
-            if std::env::args().nth(1).as_deref() != Some("metadata") {
+            if !matches!(
+                std::env::args().nth(1).as_deref(),
+                Some("metadata" | "metrics" | "status" | "doctor" | "config")
+            ) {
                 println!("=== END OF COMMAND ===");
             }
         }
@@ -221,10 +362,75 @@ async fn main() {
         Err(e) => {
             eprintln!("ERROR: {e}");
             eprintln!("=== RESULT: FAIL ===");
-            if std::env::args().nth(1).as_deref() != Some("metadata") {
+            if !matches!(
+                std::env::args().nth(1).as_deref(),
+                Some("metadata" | "metrics" | "status" | "doctor" | "config")
+            ) {
                 println!("=== END OF COMMAND ===");
             }
             std::process::exit(1);
         }
     }
+}
+
+async fn native_control_request(
+    port: u16,
+    token_file: &std::path::Path,
+    endpoint: &str,
+    compact: bool,
+) -> anyhow::Result<()> {
+    use std::io::Read;
+    use std::os::unix::fs::{MetadataExt, OpenOptionsExt};
+    anyhow::ensure!(port != 0, "invalid daemon port");
+    anyhow::ensure!(
+        matches!(
+            endpoint,
+            "metrics" | "status" | "doctor" | "config/active" | "config/reload"
+        ),
+        "invalid endpoint"
+    );
+    let file = std::fs::OpenOptions::new()
+        .read(true)
+        .custom_flags(libc::O_NOFOLLOW | libc::O_NONBLOCK)
+        .open(token_file)?;
+    let metadata = file.metadata()?;
+    anyhow::ensure!(
+        metadata.is_file()
+            && metadata.mode() & 0o077 == 0
+            && metadata.uid() == rustix::process::geteuid().as_raw()
+            && metadata.len() <= 4096,
+        "token file must be private and owned by current user"
+    );
+    let mut token = String::new();
+    file.take(4097).read_to_string(&mut token)?;
+    anyhow::ensure!(
+        token.len() <= 4096 && !token.trim().is_empty(),
+        "invalid token"
+    );
+    let client = reqwest::Client::builder()
+        .no_proxy()
+        .redirect(reqwest::redirect::Policy::none())
+        .timeout(std::time::Duration::from_secs(10))
+        .build()?;
+    let url = format!("http://127.0.0.1:{port}/api/v1/{endpoint}");
+    let response = client
+        .request(
+            if endpoint == "config/reload" {
+                reqwest::Method::POST
+            } else {
+                reqwest::Method::GET
+            },
+            url,
+        )
+        .bearer_auth(token.trim())
+        .send()
+        .await?
+        .error_for_status()?;
+    let value: serde_json::Value = response.json().await?;
+    if compact {
+        println!("{}", serde_json::to_string(&value)?);
+    } else {
+        println!("{}", serde_json::to_string_pretty(&value)?);
+    }
+    Ok(())
 }

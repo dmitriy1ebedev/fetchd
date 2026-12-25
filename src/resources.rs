@@ -162,3 +162,251 @@ impl Governor {
         self.limit
     }
 }
+
+/// Versioned, read-only resource telemetry shared by native control surfaces.
+#[derive(Debug, Clone, Serialize)]
+pub struct ResourceSnapshot {
+    pub schema_version: u32,
+    pub sampled_at_unix_ms: u64,
+    pub available_cpus: Option<usize>,
+    pub free_bytes: Option<u64>,
+    pub load_per_cpu: Option<f64>,
+    pub memory_pressure: Option<&'static str>,
+    pub unavailable: Vec<&'static str>,
+}
+
+pub fn resource_snapshot(path: &Path) -> ResourceSnapshot {
+    let mut unavailable = Vec::new();
+    let sampled_at_unix_ms = std::time::SystemTime::now()
+        .duration_since(std::time::UNIX_EPOCH)
+        .map(|d| d.as_millis().min(u64::MAX as u128) as u64)
+        .unwrap_or_else(|_| {
+            unavailable.push("sampled_at_unix_ms");
+            0
+        });
+    let available_cpus = std::thread::available_parallelism().ok().map(|n| n.get());
+    if available_cpus.is_none() {
+        unavailable.push("available_cpus");
+    }
+    let free_bytes = fs2::available_space(path).ok();
+    if free_bytes.is_none() {
+        unavailable.push("free_bytes");
+    }
+    let load_per_cpu = independent_load_per_cpu().ok();
+    if load_per_cpu.is_none() {
+        unavailable.push("load_per_cpu");
+    }
+    let memory_pressure = memory_pressure().ok().map(|p| match p {
+        MemoryPressure::Normal => "normal",
+        MemoryPressure::Warning => "warning",
+        MemoryPressure::Critical => "critical",
+    });
+    if memory_pressure.is_none() {
+        unavailable.push("memory_pressure");
+    }
+    ResourceSnapshot {
+        schema_version: 1,
+        sampled_at_unix_ms,
+        available_cpus,
+        free_bytes,
+        load_per_cpu,
+        memory_pressure,
+        unavailable,
+    }
+}
+
+#[cfg(test)]
+mod resource_snapshot_tests {
+    use super::*;
+
+    #[test]
+    fn snapshot_serializes_versioned_contract() -> Result<()> {
+        let dir = tempfile::tempdir()?;
+        let s = resource_snapshot(dir.path());
+        let v = serde_json::to_value(&s)?;
+        assert_eq!(v["schema_version"], 1);
+        assert!(s.sampled_at_unix_ms > 0);
+        assert!(s.available_cpus.is_some_and(|n| n > 0));
+        assert!(s.free_bytes.is_some());
+        if let Some(load) = s.load_per_cpu {
+            assert!(load.is_finite() && load >= 0.0);
+        }
+        assert!(v["unavailable"].is_array());
+        Ok(())
+    }
+
+    #[test]
+    fn missing_path_reports_unavailable_not_zero() -> Result<()> {
+        let dir = tempfile::tempdir()?;
+        let s = resource_snapshot(&dir.path().join("missing"));
+        assert!(s.free_bytes.is_none());
+        assert!(s.unavailable.contains(&"free_bytes"));
+        let v = serde_json::to_value(&s)?;
+        assert!(v["free_bytes"].is_null());
+        Ok(())
+    }
+
+    #[test]
+    fn snapshot_is_read_only() -> Result<()> {
+        let dir = tempfile::tempdir()?;
+        for _ in 0..5 {
+            let _ = resource_snapshot(dir.path());
+        }
+        assert_eq!(std::fs::read_dir(dir.path())?.count(), 0);
+        Ok(())
+    }
+
+    #[test]
+    fn snapshot_live_json() -> Result<()> {
+        let dir = tempfile::tempdir()?;
+        println!(
+            "RESOURCE_SNAPSHOT={}",
+            serde_json::to_string(&resource_snapshot(dir.path()))?
+        );
+        Ok(())
+    }
+}
+
+fn independent_load_per_cpu() -> Result<f64> {
+    unsafe extern "C" {
+        fn getloadavg(loadavg: *mut f64, nelem: std::ffi::c_int) -> std::ffi::c_int;
+    }
+    let mut load = 0.0;
+    let n = unsafe { getloadavg(&mut load, 1) };
+    ensure!(
+        n == 1 && load.is_finite() && load >= 0.0,
+        "load sample unavailable"
+    );
+    Ok(load / std::thread::available_parallelism()?.get() as f64)
+}
+
+#[cfg(test)]
+mod process_snapshot_tests {
+    use super::*;
+
+    #[test]
+    fn load_is_independent_of_missing_disk_path() -> Result<()> {
+        let dir = tempfile::tempdir()?;
+        let s = resource_snapshot(&dir.path().join("missing"));
+        assert!(s.free_bytes.is_none());
+        assert!(s.load_per_cpu.is_some_and(|n| n.is_finite() && n >= 0.0));
+        Ok(())
+    }
+}
+
+/// Cumulative resource counters for this process, excluding child processes.
+#[derive(Debug, Clone, Serialize)]
+pub struct ProcessSnapshot {
+    pub schema_version: u32,
+    pub pid: u32,
+    pub sampled_at_unix_ms: Option<u64>,
+    pub cpu_user_seconds: Option<f64>,
+    pub cpu_system_seconds: Option<f64>,
+    pub peak_rss_bytes: Option<u64>,
+    pub input_block_operations: Option<u64>,
+    pub output_block_operations: Option<u64>,
+    pub unavailable: Vec<&'static str>,
+}
+
+pub fn process_snapshot() -> ProcessSnapshot {
+    let mut s = ProcessSnapshot {
+        schema_version: 1,
+        pid: std::process::id(),
+        sampled_at_unix_ms: std::time::SystemTime::now()
+            .duration_since(std::time::UNIX_EPOCH)
+            .ok()
+            .and_then(|d| u64::try_from(d.as_millis()).ok()),
+        cpu_user_seconds: None,
+        cpu_system_seconds: None,
+        peak_rss_bytes: None,
+        input_block_operations: None,
+        output_block_operations: None,
+        unavailable: Vec::new(),
+    };
+    #[cfg(any(target_os = "macos", target_os = "linux"))]
+    {
+        let mut usage = std::mem::MaybeUninit::<libc::rusage>::zeroed();
+        // SAFETY: getrusage receives a valid writable pointer to rusage.
+        if unsafe { libc::getrusage(libc::RUSAGE_SELF, usage.as_mut_ptr()) } == 0 {
+            // SAFETY: successful getrusage initializes the output structure.
+            let usage = unsafe { usage.assume_init() };
+            s.cpu_user_seconds =
+                Some(usage.ru_utime.tv_sec as f64 + usage.ru_utime.tv_usec as f64 / 1_000_000.0);
+            s.cpu_system_seconds =
+                Some(usage.ru_stime.tv_sec as f64 + usage.ru_stime.tv_usec as f64 / 1_000_000.0);
+            let rss = u64::try_from(usage.ru_maxrss).ok();
+            #[cfg(target_os = "macos")]
+            {
+                s.peak_rss_bytes = rss;
+            }
+            #[cfg(target_os = "linux")]
+            {
+                s.peak_rss_bytes = rss.and_then(|n| n.checked_mul(1024));
+            }
+            s.input_block_operations = u64::try_from(usage.ru_inblock).ok();
+            s.output_block_operations = u64::try_from(usage.ru_oublock).ok();
+        }
+    }
+    if s.sampled_at_unix_ms.is_none() {
+        s.unavailable.push("sampled_at_unix_ms");
+    }
+    if s.cpu_user_seconds.is_none() {
+        s.unavailable.push("cpu_user_seconds");
+    }
+    if s.cpu_system_seconds.is_none() {
+        s.unavailable.push("cpu_system_seconds");
+    }
+    if s.peak_rss_bytes.is_none() {
+        s.unavailable.push("peak_rss_bytes");
+    }
+    if s.input_block_operations.is_none() {
+        s.unavailable.push("input_block_operations");
+    }
+    if s.output_block_operations.is_none() {
+        s.unavailable.push("output_block_operations");
+    }
+    s
+}
+
+#[cfg(test)]
+mod native_process_tests {
+    use super::*;
+
+    #[test]
+    fn process_identity_and_schema() -> Result<()> {
+        let s = process_snapshot();
+        assert_eq!(s.pid, std::process::id());
+        assert_eq!(s.schema_version, 1);
+        assert!(s.sampled_at_unix_ms.is_some());
+        assert!(serde_json::to_value(&s)?["unavailable"].is_array());
+        Ok(())
+    }
+
+    #[test]
+    #[cfg(any(target_os = "macos", target_os = "linux"))]
+    fn process_counters_monotonic() {
+        let a = process_snapshot();
+        let start = std::time::Instant::now();
+        let mut n = 0u64;
+        while start.elapsed() < std::time::Duration::from_millis(30) {
+            n = n.wrapping_add(std::hint::black_box(1));
+        }
+        std::hint::black_box(n);
+        let b = process_snapshot();
+        assert!(b.cpu_user_seconds.unwrap() >= a.cpu_user_seconds.unwrap());
+        assert!(b.cpu_system_seconds.unwrap() >= a.cpu_system_seconds.unwrap());
+        assert!(b.peak_rss_bytes.unwrap() >= a.peak_rss_bytes.unwrap());
+        assert!(b.peak_rss_bytes.unwrap() > 0);
+        assert!(b.input_block_operations.unwrap() >= a.input_block_operations.unwrap());
+        assert!(b.output_block_operations.unwrap() >= a.output_block_operations.unwrap());
+    }
+
+    #[test]
+    fn process_live_json() -> Result<()> {
+        let s = process_snapshot();
+        #[cfg(any(target_os = "macos", target_os = "linux"))]
+        assert!(s.unavailable.is_empty());
+        println!("PROCESS_SNAPSHOT={}", serde_json::to_string(&s)?);
+        Ok(())
+    }
+}

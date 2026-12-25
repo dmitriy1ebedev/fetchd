@@ -13,13 +13,23 @@ use std::{
 #[error("server ignored Range")]
 pub struct RangeUnsupported;
 
-fn segment_digest(file: &std::fs::File, start: u64, end: u64) -> Result<String> {
+async fn segment_digest(
+    file: &std::fs::File,
+    start: u64,
+    end: u64,
+    gate: &(dyn Fn(bool) -> Result<()> + Sync),
+) -> Result<String> {
+    use tokio::io::{AsyncReadExt, AsyncSeekExt};
+    let mut reader = tokio::fs::File::from_std(file.try_clone()?);
+    reader.seek(std::io::SeekFrom::Start(start)).await?;
     let mut hash = Sha256::new();
     let mut pos = start;
     let mut buf = vec![0; 1024 * 1024];
     while pos <= end {
         let n = (end - pos + 1).min(buf.len() as u64) as usize;
-        file.read_exact_at(&mut buf[..n], pos)?;
+        gate(false)?;
+        reader.read_exact(&mut buf[..n]).await?;
+        tokio::task::yield_now().await;
         hash.update(&buf[..n]);
         pos += n as u64;
     }
@@ -186,13 +196,19 @@ pub async fn download_with_progress(
         map.digests.resize(map.completed.len(), None);
     }
     for (i, (a, b)) in map.layout()?.into_iter().enumerate() {
-        if map.completed[i]
-            && map.digests[i]
-                .as_ref()
-                .is_none_or(|d| segment_digest(&file, a, b).map_or(true, |actual| actual != *d))
-        {
-            map.completed[i] = false;
-            map.digests[i] = None;
+        if map.completed[i] {
+            gate(false)?;
+            let valid = match map.digests[i].as_ref() {
+                Some(expected) => {
+                    let actual = segment_digest(&file, a, b, gate).await?;
+                    actual == *expected
+                }
+                None => false,
+            };
+            if !valid {
+                map.completed[i] = false;
+                map.digests[i] = None;
+            }
         }
     }
     save_map(&map_path, &map)?;
@@ -208,7 +224,7 @@ pub async fn download_with_progress(
                 .any(|(j, (x, y))| map.completed[j] && a >= *x && b <= *y)
             {
                 next.completed[i] = true;
-                next.digests[i] = Some(segment_digest(&file, a, b)?);
+                next.digests[i] = Some(segment_digest(&file, a, b, gate).await?);
             }
         }
         map = next;
@@ -314,43 +330,35 @@ pub async fn download_with_progress(
                     std::fs::remove_file(&temp)?;
                     return Err(e);
                 }
+                let stop = e.downcast_ref::<TransferError>().is_some_and(|error| {
+                    matches!(
+                        error,
+                        TransferError::Http(429) | TransferError::HttpRetry(429, _)
+                    ) || error.retry_after().is_some()
+                });
+                if stop {
+                    first_error = Some(e);
+                    break;
+                }
                 if first_error.is_none() {
                     first_error = Some(e);
                 }
             }
         }
     }
+    drop(transfers);
     commit_batch(&file, &map_path, &mut map, &mut batch).await?;
     if let Some(e) = first_error {
         return Err(e);
     }
 
     file.sync_all()?;
-    let path = temp.clone();
-    let expected = sha.to_owned();
-    let verified = tokio::task::spawn_blocking(move || -> Result<()> {
-        let mut f = std::fs::File::open(path)?;
-        let mut h = Sha256::new();
-        let mut b = vec![0; 1024 * 1024];
-        loop {
-            let n = f.read(&mut b)?;
-            if n == 0 {
-                break;
-            }
-            h.update(&b[..n]);
-        }
-        ensure!(
-            hex::encode(h.finalize()).eq_ignore_ascii_case(&expected),
-            "SHA256 mismatch"
-        );
-        Ok(())
-    })
-    .await?;
-    if let Err(e) = verified {
+    let actual = segment_digest(&file, 0, size - 1, gate).await?;
+    if !actual.eq_ignore_ascii_case(sha) {
         map.completed.fill(false);
         map.digests.fill(None);
         save_map(&map_path, &map)?;
-        return Err(e);
+        anyhow::bail!("SHA256 mismatch");
     }
     gate(true)?;
     std::fs::hard_link(&temp, &dst)?;
@@ -407,5 +415,117 @@ async fn guarded<T>(
     tokio::pin!(future);
     loop {
         tokio::select! {v=&mut future=>return Ok(v),_=tokio::time::sleep(std::time::Duration::from_millis(250))=>gate(false)?,}
+    }
+}
+
+#[cfg(test)]
+mod lease_hash_regression {
+    use super::*;
+    use std::sync::atomic::{AtomicBool, AtomicUsize, Ordering};
+
+    #[tokio::test(flavor = "current_thread")]
+    async fn checkpoint_hash_yields_to_scheduler() {
+        let dir = tempfile::tempdir().unwrap();
+        let path = dir.path().join("checkpoint");
+        let body = vec![0x5a_u8; 8 * 1024 * 1024];
+        std::fs::write(&path, &body).unwrap();
+        let file = std::fs::File::open(&path).unwrap();
+        let expected = hex::encode(Sha256::digest(&body));
+        let done = AtomicBool::new(false);
+        let ticks = AtomicUsize::new(0);
+        let hashing = async {
+            let result = segment_digest(&file, 0, body.len() as u64 - 1, &|_| Ok(())).await;
+            done.store(true, Ordering::SeqCst);
+            result
+        };
+        let heartbeat = async {
+            while !done.load(Ordering::SeqCst) {
+                ticks.fetch_add(1, Ordering::SeqCst);
+                tokio::task::yield_now().await;
+            }
+        };
+        let (actual, ()) = tokio::join!(hashing, heartbeat);
+        assert_eq!(actual.unwrap(), expected);
+        assert!(ticks.load(Ordering::SeqCst) >= 2);
+    }
+
+    #[tokio::test]
+    async fn checkpoint_hash_stops_on_gate_failure() {
+        let dir = tempfile::tempdir().unwrap();
+        let path = dir.path().join("checkpoint");
+        let body = vec![0x3c_u8; 8 * 1024 * 1024];
+        std::fs::write(&path, &body).unwrap();
+        let file = std::fs::File::open(&path).unwrap();
+        let calls = AtomicUsize::new(0);
+        let gate = |publish: bool| -> Result<()> {
+            assert!(!publish);
+            let n = calls.fetch_add(1, Ordering::SeqCst);
+            ensure!(n < 2, "lease lost");
+            Ok(())
+        };
+        let error = segment_digest(&file, 0, body.len() as u64 - 1, &gate)
+            .await
+            .unwrap_err();
+        assert_eq!(error.to_string(), "lease lost");
+        assert_eq!(calls.load(Ordering::SeqCst), 3);
+        assert_eq!(std::fs::read(&path).unwrap(), body);
+    }
+}
+
+#[cfg(test)]
+mod sqlite_hash_integration {
+    use super::segment_digest;
+    use crate::queue::{NewJob, Queue};
+
+    use std::sync::atomic::{AtomicUsize, Ordering};
+    use tempfile::TempDir;
+
+    fn fixture() -> (TempDir, Queue, String) {
+        let dir = tempfile::tempdir().unwrap();
+
+        let mut q = Queue::open(&dir.path().join("queue.sqlite3")).unwrap();
+
+        let id = q
+            .add(&NewJob {
+                url: "https://example.com/test".into(),
+                destination: dir.path().join("payload").to_string_lossy().into_owned(),
+                sha256: Some("a".repeat(64)),
+                expected_size: Some(1000),
+                priority: 0,
+                idempotency_key: "lease-test".into(),
+            })
+            .unwrap();
+
+        (dir, q, id)
+    }
+
+    #[tokio::test(flavor = "current_thread")]
+    async fn sqlite_lease_renews_during_checkpoint_hash() {
+        let (dir, mut q, id) = fixture();
+        let owner = q.claim_leased(60).unwrap().unwrap().worker.unwrap();
+        let path = dir.path().join("lease-hash-test.bin");
+        let body = vec![0x42_u8; 8 * 1024 * 1024];
+        std::fs::write(&path, &body).unwrap();
+        let file = std::fs::File::open(&path).unwrap();
+        let calls = AtomicUsize::new(0);
+        let q = std::sync::Mutex::new(q);
+        let gate = |publish: bool| -> anyhow::Result<()> {
+            assert!(!publish);
+            calls.fetch_add(1, Ordering::SeqCst);
+            anyhow::ensure!(q.lock().unwrap().lease_valid(&id, &owner)?, "lease lost");
+            Ok(())
+        };
+        let hashing = segment_digest(&file, 0, body.len() as u64 - 1, &gate);
+        let renewal = async {
+            while calls.load(Ordering::SeqCst) == 0 {
+                tokio::task::yield_now().await;
+            }
+            q.lock().unwrap().renew_lease(&id, &owner, 120).unwrap();
+        };
+        let (result, ()) = tokio::join!(hashing, renewal);
+        use sha2::Digest;
+        assert_eq!(result.unwrap(), hex::encode(sha2::Sha256::digest(&body)));
+        assert!(calls.load(Ordering::SeqCst) >= 8);
+        assert!(q.lock().unwrap().lease_valid(&id, &owner).unwrap());
     }
 }

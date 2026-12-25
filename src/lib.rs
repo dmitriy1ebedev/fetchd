@@ -32,3 +32,13 @@ mod cleanup;
 pub mod handoff;
 
 pub mod transfer_error;
+
+pub mod torrent;
+
+pub mod media_range;
+
+pub mod torrent_http;
+
+pub mod adaptive_window;
+
+pub mod native_config;

@@ -68,9 +68,33 @@ fn record_recovery(
 pub async fn run_scheduler(
     guard: DaemonGuard,
     config: DaemonConfig,
+    shutdown: watch::Receiver<bool>,
+) -> Result<SchedulerReport> {
+    let (_reload_tx, reload_rx) = watch::channel(None);
+    run_scheduler_reloadable(guard, config, shutdown, reload_rx).await
+}
+
+pub async fn run_scheduler_reloadable(
+    guard: DaemonGuard,
+    config: DaemonConfig,
+    shutdown: watch::Receiver<bool>,
+    reload: watch::Receiver<Option<(DaemonConfig, String)>>,
+) -> Result<SchedulerReport> {
+    let (active, _) = watch::channel(String::new());
+    run_scheduler_observed(guard, config, shutdown, reload, active).await
+}
+
+pub async fn run_scheduler_observed(
+    guard: DaemonGuard,
+    mut config: DaemonConfig,
     mut shutdown: watch::Receiver<bool>,
+    mut reload: watch::Receiver<Option<(DaemonConfig, String)>>,
+    active: watch::Sender<String>,
 ) -> Result<SchedulerReport> {
     config.validate()?;
+    let mut reload_open = true;
+    let mut pending: Option<(DaemonConfig, String)> = None;
+
     let db = guard.database();
     let queue = crate::queue::Queue::open(&db)?;
     let mut report = SchedulerReport::default();
@@ -95,20 +119,50 @@ pub async fn run_scheduler(
         if *shutdown.borrow() {
             break;
         }
+        if pending.is_some()
+            && workers.is_empty()
+            && recovery.is_none()
+            && let Some((candidate, revision)) = pending.take()
+        {
+            config = candidate;
+            governor = crate::resources::Governor::new(config.concurrency);
+            poll = interval(Duration::from_millis(config.poll_millis));
+            poll.set_missed_tick_behavior(MissedTickBehavior::Delay);
+            recovery_tick = interval(Duration::from_secs(config.recovery_interval_seconds));
+            recovery_tick.set_missed_tick_behavior(MissedTickBehavior::Delay);
+            recovery_tick.tick().await;
+            active.send_replace(revision.clone());
+            tracing::info!(revision=%revision,concurrency=config.concurrency,"config reload applied");
+        }
         tokio::select! {
             biased;
             changed=shutdown.changed()=> {
                 if changed.is_err() || *shutdown.borrow() { break; }
             }
+            changed=reload.changed(), if reload_open => {
+                if changed.is_err() {
+                    reload_open=false;
+                } else {
+                    let update=reload.borrow_and_update().clone();
+                    if let Some((candidate,revision))=update {
+                        if candidate.validate().is_err() {
+                            tracing::warn!("config reload rejected by scheduler");
+                            continue;
+                        }
+                        tracing::info!(revision=%revision,active=workers.len(),"config reload queued");
+                        pending=Some((candidate,revision));
+                    }
+                }
+            }
             result=workers.join_next(), if !workers.is_empty()=> {
                 if let Some(result)=result { record(result,&mut report); }
             }
             _=recovery_tick.tick()=> {
-                if recovery.is_none() { recovery=Some(recovery_task(db.clone(),config.max_attempts)); }
+                if recovery.is_none() && pending.is_none() { recovery=Some(recovery_task(db.clone(),config.max_attempts)); }
             }
             _=poll.tick()=> {
                 if recovery.as_ref().is_some_and(|task| task.is_finished()) && let Some(task) = recovery.take() { record_recovery(task.await, &mut report); }
-                if recovery.is_none() {
+                if recovery.is_none() && pending.is_none() {
                     let ready=queue.ready_count()?;
                     if ready==0 {continue;}
                     let sample=if config.resources.adaptive {crate::resources::sample(db.parent().context("missing state directory")?).ok()}else{None};

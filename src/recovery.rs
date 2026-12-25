@@ -124,6 +124,14 @@ pub fn recover(database: &Path, max_attempts: i64) -> Result<RecoveryReport> {
             report.deferred += 1;
             continue;
         }
+        if queue.requested_control(&job.id)?.as_deref() == Some("cancel") {
+            if crate::cleanup::partials(&destination).is_err() {
+                report.deferred += 1;
+                continue;
+            }
+            queue.cancel_recovered(&job.id)?;
+            continue;
+        }
         match fs::symlink_metadata(&destination) {
             Ok(meta) => {
                 if !meta.file_type().is_file() {
@@ -132,7 +140,9 @@ pub fn recover(database: &Path, max_attempts: i64) -> Result<RecoveryReport> {
                 }
                 let computed = queue.computed_digest(&job.id)?;
                 let Some(sha) = job.sha256.as_deref().or(computed.as_deref()) else {
-                    report.deferred += 1;
+                    if queue.fail_recovered(&job.id, "Recovery: trusted checksum unavailable")? {
+                        report.failed += 1;
+                    }
                     continue;
                 };
                 match verify_final(&destination, sha, job.expected_size) {
@@ -141,7 +151,20 @@ pub fn recover(database: &Path, max_attempts: i64) -> Result<RecoveryReport> {
                             report.completed += 1;
                         }
                     }
-                    Err(_) => report.deferred += 1,
+                    Err(e) => {
+                        let reason = match e.to_string().as_str() {
+                            "SHA256 mismatch" => Some("Recovery: SHA256 mismatch"),
+                            "size mismatch" => Some("Recovery: size mismatch"),
+                            _ => None,
+                        };
+                        if let Some(reason) = reason {
+                            if queue.fail_recovered(&job.id, reason)? {
+                                report.failed += 1;
+                            }
+                        } else {
+                            report.deferred += 1;
+                        }
+                    }
                 }
                 continue;
             }
@@ -152,7 +175,12 @@ pub fn recover(database: &Path, max_attempts: i64) -> Result<RecoveryReport> {
             }
         }
         if queue.requested_control(&job.id)?.as_deref() == Some("cancel") {
-            crate::cleanup::partials(&destination)?;
+            if crate::cleanup::partials(&destination).is_err() {
+                report.deferred += 1;
+                continue;
+            }
+            queue.cancel_recovered(&job.id)?;
+            continue;
         }
         if queue.requeue_recovered(&job.id, max_attempts)? {
             if job.attempts >= max_attempts {

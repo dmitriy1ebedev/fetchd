@@ -174,7 +174,7 @@ fn attempt_limit_enforced() {
 }
 
 #[test]
-fn untrusted_final_file_deferred() {
+fn untrusted_final_file_failed_preserved() {
     let f = Fixture::new(false);
 
     fs::write(&f.dst, BODY).unwrap();
@@ -182,9 +182,13 @@ fn untrusted_final_file_deferred() {
 
     let report = recover(&f.db, 3).unwrap();
 
-    assert_eq!(report.deferred, 1);
-    assert_eq!(f.state(), "RECOVERING");
+    assert_eq!(report.failed, 1);
+    assert_eq!(f.state(), "FAILED");
     assert_eq!(fs::read(&f.dst).unwrap(), BODY);
+    let again = recover(&f.db, 3).unwrap();
+    assert_eq!(again.failed, 0);
+    assert_eq!(again.deferred, 0);
+    assert_eq!(f.state(), "FAILED");
 }
 
 #[test]
@@ -239,12 +243,16 @@ async fn corrupt_final_never_overwritten() {
     fs::write(&f.dst, &corrupt).unwrap();
     f.expire();
     let report = recover(&f.db, 3).unwrap();
-    assert_eq!(report.deferred, 1);
+    assert_eq!(report.failed, 1);
     assert_eq!(report.completed, 0);
     let worker = Worker::new(f.db.clone(), 60, Duration::from_secs(5)).unwrap();
     assert_eq!(worker.run_once().await.unwrap(), Outcome::Idle);
-    assert_eq!(f.state(), "RECOVERING");
+    assert_eq!(f.state(), "FAILED");
     assert_eq!(fs::read(&f.dst).unwrap(), corrupt);
+    let again = recover(&f.db, 3).unwrap();
+    assert_eq!(again.failed, 0);
+    assert_eq!(again.deferred, 0);
+    assert_eq!(f.state(), "FAILED");
 }
 
 #[test]
@@ -281,15 +289,19 @@ fn direct_completion_is_idempotent() {
 }
 
 #[test]
-fn wrong_final_size_deferred() {
+fn wrong_final_size_failed_preserved() {
     let f = Fixture::new(true);
     fs::write(&f.dst, &BODY[..8]).unwrap();
     f.expire();
     let report = recover(&f.db, 3).unwrap();
-    assert_eq!(report.deferred, 1);
+    assert_eq!(report.failed, 1);
     assert_eq!(report.completed, 0);
-    assert_eq!(f.state(), "RECOVERING");
+    assert_eq!(f.state(), "FAILED");
     assert_eq!(fs::read(&f.dst).unwrap(), &BODY[..8]);
+    let again = recover(&f.db, 3).unwrap();
+    assert_eq!(again.failed, 0);
+    assert_eq!(again.deferred, 0);
+    assert_eq!(f.state(), "FAILED");
 }
 
 #[test]
@@ -349,4 +361,37 @@ fn browser_recovery_removes_only_owned_stage() {
     assert_eq!(recover(&f.db, 3).unwrap().requeued, 1);
     assert!(!owned.exists());
     assert_eq!(fs::read(other.join("payload")).unwrap(), BODY);
+}
+
+#[test]
+fn cancel_recovering_preserves_final_and_respects_lock() {
+    use std::os::unix::fs::PermissionsExt;
+    let f = Fixture::new(true);
+    fs::set_permissions(f.dst.parent().unwrap(), fs::Permissions::from_mode(0o700)).unwrap();
+    let corrupt = vec![0_u8; BODY.len()];
+    fs::write(&f.dst, &corrupt).unwrap();
+    let part = f.suffix(".part");
+    fs::write(&part, &BODY[..8]).unwrap();
+    let lock = OpenOptions::new()
+        .create(true)
+        .truncate(false)
+        .read(true)
+        .write(true)
+        .open(f.suffix(".lock"))
+        .unwrap();
+    FileExt::try_lock_exclusive(&lock).unwrap();
+    f.expire();
+    assert_eq!(recover(&f.db, 3).unwrap().locked, 1);
+    let q = Queue::open(&f.db).unwrap();
+    assert!(q.control(&f.id, "cancel", None).unwrap());
+    assert_eq!(recover(&f.db, 3).unwrap().locked, 1);
+    assert_eq!(f.state(), "RECOVERING");
+    assert!(part.exists());
+    drop(lock);
+    recover(&f.db, 3).unwrap();
+    assert_eq!(f.state(), "CANCELLED");
+    assert_eq!(fs::read(&f.dst).unwrap(), corrupt);
+    assert!(!part.exists());
+    recover(&f.db, 3).unwrap();
+    assert_eq!(f.state(), "CANCELLED");
 }

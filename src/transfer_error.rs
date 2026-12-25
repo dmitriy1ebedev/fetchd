@@ -21,10 +21,22 @@ impl TransferError {
     }
     fn parse_retry_after(value: &str) -> Option<u64> {
         let value = value.trim_ascii();
-        if value.is_empty() || !value.bytes().all(|b| b.is_ascii_digit()) {
+        if value.is_empty() {
             return None;
         }
-        value.parse::<u64>().ok().map(|n| n.min(3600))
+        if value.bytes().all(|b| b.is_ascii_digit()) {
+            return value.parse::<u64>().ok().map(|n| n.min(3600));
+        }
+        let deadline = httpdate::parse_http_date(value).ok()?;
+        let delay = deadline
+            .duration_since(std::time::SystemTime::now())
+            .unwrap_or_default();
+        Some(
+            delay
+                .as_secs()
+                .saturating_add(u64::from(delay.subsec_nanos() > 0))
+                .min(3600),
+        )
     }
     pub fn retry_after(&self) -> Option<u64> {
         match self {
@@ -65,10 +77,14 @@ mod retry_tests {
             ("-1", None),
             ("", None),
             ("１２", None),
-            ("Wed, 21 Oct 2015 07:28:00 GMT", None),
+            ("Wed, 21 Oct 2015 07:28:00 GMT", Some(0)),
         ] {
             assert_eq!(TransferError::parse_retry_after(s), expected);
         }
+        let future = httpdate::fmt_http_date(
+            std::time::SystemTime::now() + std::time::Duration::from_secs(120),
+        );
+        assert!((118..=120).contains(&TransferError::parse_retry_after(&future).unwrap()));
         let mut h = reqwest::header::HeaderMap::new();
         h.insert(
             reqwest::header::RETRY_AFTER,

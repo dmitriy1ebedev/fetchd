@@ -218,6 +218,26 @@ async fn fetch(
             Some(remote_total)
         }
 
+        StatusCode::RANGE_NOT_SATISFIABLE if offset > 0 && sha.is_some() => {
+            let remote_total = response
+                .headers()
+                .get(header::CONTENT_RANGE)
+                .and_then(|v| v.to_str().ok())
+                .and_then(|v| v.strip_prefix("bytes */"))
+                .and_then(|v| v.parse::<u64>().ok());
+            if remote_total == Some(offset) && size.is_none_or(|expected| expected == offset) {
+                let expected = sha.context("trusted checksum required")?;
+                guarded_wait(verify(&part, expected, Some(offset)), gate).await??;
+                fs::File::open(&part).await?.sync_all().await?;
+                gate(true)?;
+                checkpoint(expected)?;
+                publish(&part, dst)?;
+                println!("COMPLETE: verified partial published after HTTP 416");
+                return Ok(expected.to_ascii_lowercase());
+            }
+            bail!(TransferError::from_response(416, response.headers()));
+        }
+
         status => bail!(TransferError::from_response(
             status.as_u16(),
             response.headers()
