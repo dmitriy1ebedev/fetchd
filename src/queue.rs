@@ -268,6 +268,35 @@ impl Queue {
         let n:i64=self.conn.query_row("SELECT count(*) FROM jobs WHERE state='QUEUED' OR (state='RETRY_WAIT' AND updated_at<=unixepoch())",[],|r|r.get(0))?;
         Ok(usize::try_from(n)?)
     }
+    pub fn status_counts(&self) -> Result<serde_json::Value> {
+        let mut stmt = self
+            .conn
+            .prepare("SELECT state, count(*) FROM jobs GROUP BY state")?;
+        let mut obj = serde_json::Map::new();
+        let mut total: i64 = 0;
+        let rows = stmt.query_map([], |r| Ok((r.get::<_, String>(0)?, r.get::<_, i64>(1)?)))?;
+        for row in rows {
+            let (state, n) = row?;
+            total += n;
+            obj.insert(state.to_ascii_lowercase(), serde_json::Value::from(n));
+        }
+        obj.insert("total".into(), serde_json::Value::from(total));
+        Ok(serde_json::Value::Object(obj))
+    }
+    pub fn active_lease_count(&self) -> Result<i64> {
+        Ok(self.conn.query_row(
+            "SELECT count(*) FROM worker_leases WHERE expires_at>unixepoch()",
+            [],
+            |r| r.get(0),
+        )?)
+    }
+    pub fn recovering_count(&self) -> Result<i64> {
+        Ok(self.conn.query_row(
+            "SELECT count(*) FROM jobs WHERE state='RECOVERING'",
+            [],
+            |r| r.get(0),
+        )?)
+    }
     pub(crate) fn recovering(&self) -> Result<Vec<Job>> {
         let sql = format!("SELECT {COLUMNS} FROM jobs WHERE state='RECOVERING'");
         let mut stmt = self.conn.prepare(&sql)?;

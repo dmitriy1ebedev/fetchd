@@ -92,6 +92,29 @@ async fn exercise(engine: &str) {
             .status(),
         401
     );
+    assert_eq!(
+        client
+            .get(format!("{base}/status"))
+            .send()
+            .await
+            .unwrap()
+            .status(),
+        401
+    );
+    let status: serde_json::Value = client
+        .get(format!("{base}/status"))
+        .bearer_auth(&token)
+        .send()
+        .await
+        .unwrap()
+        .error_for_status()
+        .unwrap()
+        .json()
+        .await
+        .unwrap();
+    assert_eq!(status["status"], "ok");
+    assert_eq!(status["version"], env!("CARGO_PKG_VERSION"));
+    assert!(status["jobs"].is_object());
     let payload = serde_json::json!({"url":format!("http://{fixture_addr}/file{}",if engine=="http"{""}else{"#fixture"}),
         "engine":engine,"destination":"payload","sha256":hex::encode(Sha256::digest(body.as_bytes())),
         "expected_size":body.len(),"priority":0,"idempotency_key":"unified-test"});
@@ -181,4 +204,105 @@ async fn exercise(engine: &str) {
     assert_eq!(report.aborted, 0);
     api_task.abort();
     fixture_task.abort();
+}
+#[tokio::test]
+async fn api_job_validation_reasons_and_retry_at() {
+    let dir = tempfile::tempdir().unwrap();
+    fs::set_permissions(dir.path(), fs::Permissions::from_mode(0o700)).unwrap();
+    let root = dir.path().join("downloads");
+    fs::create_dir(&root).unwrap();
+    fs::set_permissions(&root, fs::Permissions::from_mode(0o700)).unwrap();
+    let token = "b".repeat(64);
+    let token_file = dir.path().join("token");
+    fs::write(&token_file, &token).unwrap();
+    fs::set_permissions(&token_file, fs::Permissions::from_mode(0o600)).unwrap();
+    let guard = DaemonGuard::acquire(dir.path()).unwrap();
+    let api = load_api(guard.database(), root.clone(), token_file).unwrap();
+    let socket = tokio::net::TcpListener::bind("127.0.0.1:0").await.unwrap();
+    let base = format!("http://{}/api/v1", socket.local_addr().unwrap());
+    let api_task = tokio::spawn(async move {
+        axum::serve(socket, router(api)).await.unwrap();
+    });
+    let client = reqwest::Client::builder()
+        .timeout(Duration::from_secs(5))
+        .build()
+        .unwrap();
+    let bad = client
+        .post(format!("{base}/jobs"))
+        .bearer_auth(&token)
+        .json(&serde_json::json!({
+            "url":"http://127.0.0.1:1/file",
+            "destination":"/etc/evil",
+            "sha256":"0".repeat(64),
+            "expected_size":1,
+            "priority":0,
+            "idempotency_key":"bad-dest"
+        }))
+        .send()
+        .await
+        .unwrap();
+    assert_eq!(bad.status(), 400);
+    let bad: serde_json::Value = bad.json().await.unwrap();
+    assert_eq!(bad["error"], "invalid job");
+    assert!(bad["reason"].as_str().unwrap().contains("bare filename"));
+    let ok = client
+        .post(format!("{base}/jobs"))
+        .bearer_auth(&token)
+        .json(&serde_json::json!({
+            "url":"http://127.0.0.1:1/file",
+            "destination":"retry-fixture",
+            "sha256":"0".repeat(64),
+            "expected_size":1,
+            "priority":0,
+            "idempotency_key":"retry-fixture"
+        }))
+        .send()
+        .await
+        .unwrap();
+    assert_eq!(ok.status(), 202);
+    let id = ok.json::<serde_json::Value>().await.unwrap()["id"]
+        .as_str()
+        .unwrap()
+        .to_string();
+    let before: serde_json::Value = client
+        .get(format!("{base}/jobs/{id}"))
+        .bearer_auth(&token)
+        .send()
+        .await
+        .unwrap()
+        .json()
+        .await
+        .unwrap();
+    assert!(before["retry_at"].is_null());
+    let conn = rusqlite::Connection::open(guard.database()).unwrap();
+    conn.execute(
+        "UPDATE jobs SET state='RETRY_WAIT',updated_at=unixepoch()+120 WHERE id=?1",
+        [&id],
+    )
+    .unwrap();
+    drop(conn);
+    for path in [format!("{base}/jobs/{id}"), format!("{base}/jobs")] {
+        let raw = client
+            .get(path)
+            .bearer_auth(&token)
+            .send()
+            .await
+            .unwrap()
+            .text()
+            .await
+            .unwrap();
+        let v: serde_json::Value = serde_json::from_str(&raw).unwrap();
+        let entry = if v.is_array() {
+            v.as_array()
+                .unwrap()
+                .iter()
+                .find(|j| j["id"] == id)
+                .unwrap()
+        } else {
+            &v
+        };
+        assert!(entry["retry_at"].as_i64().unwrap() > 0);
+        assert_eq!(entry["retry_at"], entry["updated_at"]);
+    }
+    api_task.abort();
 }

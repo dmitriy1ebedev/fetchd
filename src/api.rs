@@ -24,6 +24,19 @@ fn reply(code: StatusCode, value: Value) -> Response {
 fn rejected() -> Response {
     reply(StatusCode::CONFLICT, json!({"error":"rejected"}))
 }
+fn invalid_job(reason: &'static str) -> Response {
+    reply(
+        StatusCode::BAD_REQUEST,
+        json!({"error":"invalid job","reason":reason}),
+    )
+}
+fn retry_at(j: &crate::queue::Job) -> Option<i64> {
+    let now = std::time::SystemTime::now()
+        .duration_since(std::time::UNIX_EPOCH)
+        .ok()?
+        .as_secs() as i64;
+    (j.state == "RETRY_WAIT" && j.updated_at > now).then_some(j.updated_at)
+}
 async fn auth(State(s): State<Api>, r: Request, n: Next) -> Response {
     let valid = r
         .headers()
@@ -95,7 +108,7 @@ async fn show(State(s): State<Api>, Path(id): Path<String>) -> Response {
     match db(s, move |q| Ok((q.get(&id)?,q.computed_digest(&id)?))).await {
         Ok((Some(j),digest)) => Json(
             json!({"computed_sha256":digest,"id":j.id,"state":j.state,"destination":j.destination,
-            "priority":j.priority,"expected_size":j.expected_size,"downloaded":j.downloaded,"updated_at":j.updated_at,"engine":j.engine,"total_bytes":j.total_bytes,"bytes_per_second":j.bytes_per_second,"eta_seconds":j.total_bytes.zip(j.bytes_per_second).filter(|(_,r)|*r>0.0).map(|(n,r)|n.saturating_sub(j.downloaded).max(0) as f64/r),"attempts":j.attempts,"error":j.error,"integrity":if j.sha256.is_some(){"expected_sha256"}else{"unverified_source"}}),
+            "priority":j.priority,"expected_size":j.expected_size,"downloaded":j.downloaded,"updated_at":j.updated_at,"retry_at":retry_at(&j),"engine":j.engine,"total_bytes":j.total_bytes,"bytes_per_second":j.bytes_per_second,"eta_seconds":j.total_bytes.zip(j.bytes_per_second).filter(|(_,r)|*r>0.0).map(|(n,r)|n.saturating_sub(j.downloaded).max(0) as f64/r),"attempts":j.attempts,"error":j.error,"integrity":if j.sha256.is_some(){"expected_sha256"}else{"unverified_source"}}),
         )
         .into_response(),
         Ok((None,_)) => reply(StatusCode::NOT_FOUND, json!({"error":"not found"})),
@@ -103,7 +116,28 @@ async fn show(State(s): State<Api>, Path(id): Path<String>) -> Response {
     }
 }
 async fn health() -> Json<Value> {
-    Json(json!({"status":"ok","experimental":true}))
+    Json(json!({"status":"ok","experimental":true,"version":env!("CARGO_PKG_VERSION")}))
+}
+
+async fn status(State(s): State<Api>) -> Response {
+    match db(s, move |q| {
+        let jobs = q.status_counts()?;
+        let leases = q.active_lease_count()?;
+        let recovering = q.recovering_count()?;
+        Ok(json!({
+            "status":"ok",
+            "version": env!("CARGO_PKG_VERSION"),
+            "experimental": true,
+            "jobs": jobs,
+            "active_leases": leases,
+            "recovering": recovering,
+        }))
+    })
+    .await
+    {
+        Ok(v) => Json(v).into_response(),
+        Err(_) => rejected(),
+    }
 }
 #[derive(Deserialize)]
 struct Page {
@@ -117,7 +151,7 @@ async fn list(State(s): State<Api>, Query(page): Query<Page>) -> Response {
             json!({"error":"invalid page size"}),
         );
     }
-    match db(s,move |q|if page.limit.is_some()||page.offset.is_some(){q.list_page(page.limit.unwrap_or(100),page.offset.unwrap_or(0))}else{q.list()}).await{Ok(jobs)=>Json(jobs.into_iter().map(|j|json!({"id":j.id,"state":j.state,"destination":j.destination,"priority":j.priority,"expected_size":j.expected_size,"downloaded":j.downloaded,"updated_at":j.updated_at,"engine":j.engine,"total_bytes":j.total_bytes,"bytes_per_second":j.bytes_per_second,"eta_seconds":j.total_bytes.zip(j.bytes_per_second).filter(|(_,r)|*r>0.0).map(|(n,r)|n.saturating_sub(j.downloaded).max(0) as f64/r),"attempts":j.attempts,"error":j.error,"integrity":if j.sha256.is_some(){"expected_sha256"}else{"unverified_source"}})).collect::<Vec<_>>()).into_response(),Err(_)=>rejected()}
+    match db(s,move |q|if page.limit.is_some()||page.offset.is_some(){q.list_page(page.limit.unwrap_or(100),page.offset.unwrap_or(0))}else{q.list()}).await{Ok(jobs)=>Json(jobs.into_iter().map(|j|json!({"id":j.id,"state":j.state,"destination":j.destination,"priority":j.priority,"expected_size":j.expected_size,"downloaded":j.downloaded,"updated_at":j.updated_at,"retry_at":retry_at(&j),"engine":j.engine,"total_bytes":j.total_bytes,"bytes_per_second":j.bytes_per_second,"eta_seconds":j.total_bytes.zip(j.bytes_per_second).filter(|(_,r)|*r>0.0).map(|(n,r)|n.saturating_sub(j.downloaded).max(0) as f64/r),"attempts":j.attempts,"error":j.error,"integrity":if j.sha256.is_some(){"expected_sha256"}else{"unverified_source"}})).collect::<Vec<_>>()).into_response(),Err(_)=>rejected()}
 }
 #[derive(Deserialize)]
 struct AddRequest {
@@ -155,20 +189,35 @@ async fn add(State(s): State<Api>, Json(mut request): Json<AddRequest>) -> Respo
             && u.username().is_empty()
             && u.password().is_none()
     });
-    if !valid
-        || !(if browser {
-            trusted && browser_url && !j.url.chars().any(char::is_control)
-        } else {
-            engine == "http" && local
-        })
-        || !j
-            .sha256
-            .as_ref()
-            .is_none_or(|v| v.len() == 64 && v.bytes().all(|b| b.is_ascii_hexdigit()))
-        || !j.expected_size.is_none_or(|v| v >= 0)
-        || (!trusted && (j.sha256.is_none() || j.expected_size.is_none()))
-    {
-        return reply(StatusCode::BAD_REQUEST, json!({"error":"invalid job"}));
+    let source_valid = if browser {
+        trusted && browser_url && !j.url.chars().any(char::is_control)
+    } else {
+        engine == "http" && local
+    };
+    for (ok, reason) in [
+        (
+            valid,
+            "destination must be a bare filename (letters, digits, ., -, _)",
+        ),
+        (source_valid, "unsupported engine or disallowed source URL"),
+        (
+            j.sha256
+                .as_ref()
+                .is_none_or(|v| v.len() == 64 && v.bytes().all(|b| b.is_ascii_hexdigit())),
+            "sha256 must be 64 hex characters",
+        ),
+        (
+            j.expected_size.is_none_or(|v| v >= 0),
+            "expected_size must be non-negative",
+        ),
+        (
+            trusted || (j.sha256.is_some() && j.expected_size.is_some()),
+            "trusted-agent mode requires sha256 and expected_size",
+        ),
+    ] {
+        if !ok {
+            return invalid_job(reason);
+        }
     }
     let dest = s.root.join(name);
     for p in [
@@ -204,6 +253,7 @@ async fn control(State(s): State<Api>, Path(id): Path<String>, Json(c): Json<Con
 pub fn router(s: Api) -> Router {
     Router::new()
         .route("/api/v1/health", get(health))
+        .route("/api/v1/status", get(status))
         .route("/api/v1/jobs", get(list).post(add))
         .route("/api/v1/jobs/{id}", get(show))
         .route("/api/v1/jobs/{id}/control", axum::routing::post(control))

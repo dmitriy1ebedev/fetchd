@@ -5,10 +5,11 @@ Status: implemented; experimental daemon.
 - Native Axum API integrated into the existing Tokio daemon.
 - Loopback binding 127.0.0.1:8765; bearer authentication with constant-time comparison.
 - Versioned JSON responses, bounded request bodies, structured errors.
-- GET /api/v1/health, GET /api/v1/jobs, GET /api/v1/jobs/{id}.
+- GET /api/v1/health (liveness/version), GET /api/v1/status (queue/lease/recovery summary), GET /api/v1/jobs, GET /api/v1/jobs/{id}.
 - POST /api/v1/jobs with idempotency key and validated destination.
 - Explicit cancel, retry, pause, resume and priority transitions; unsupported transitions must fail safely.
-- CLI commands status, list, add, show, cancel, retry, pause, resume, priority.
+- CLI commands health, status, list, add, show, cancel, retry, pause, resume, priority.
+- Validation failures return `{"error":"invalid job","reason":"..."}` with an actionable reason; job responses include `retry_at` (Unix deadline for `RETRY_WAIT`, `null` otherwise).
 - No arbitrary filesystem access, token disclosure or unrestricted remote URL access.
 - Isolated integration tests before production installation.
 - Production publication fencing, shutdown bounds and retry policy remain acceptance gates.
