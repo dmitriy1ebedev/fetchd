@@ -119,7 +119,8 @@ impl Queue {
                 job_id TEXT PRIMARY KEY
                     REFERENCES jobs(id) ON DELETE CASCADE,
                 owner TEXT NOT NULL,
-                expires_at INTEGER NOT NULL
+                expires_at INTEGER NOT NULL,
+                interrupted INTEGER NOT NULL DEFAULT 0
             );
 
             CREATE INDEX IF NOT EXISTS lease_expiration
@@ -139,6 +140,16 @@ impl Queue {
         )?;
         conn.execute_batch("CREATE TABLE IF NOT EXISTS job_rates(job_id TEXT PRIMARY KEY REFERENCES jobs(id) ON DELETE CASCADE,rate REAL NOT NULL,sampled_at INTEGER NOT NULL)")?;
         conn.execute_batch("CREATE TABLE IF NOT EXISTS job_browser(job_id TEXT PRIMARY KEY REFERENCES jobs(id) ON DELETE CASCADE,engine TEXT NOT NULL,total INTEGER)")?;
+        let columns: Vec<String> = conn
+            .prepare("PRAGMA table_info(worker_leases)")?
+            .query_map([], |r| r.get(1))?
+            .collect::<std::result::Result<_, _>>()?;
+        if !columns.iter().any(|c| c == "interrupted") {
+            conn.execute(
+                "ALTER TABLE worker_leases ADD COLUMN interrupted INTEGER NOT NULL DEFAULT 0",
+                [],
+            )?;
+        }
         Ok(Self { conn })
     }
 
@@ -498,10 +509,21 @@ impl Queue {
         Ok(Some(job))
     }
 
-    // Called only by the singleton scheduler after all its workers have joined.
-    pub(crate) fn expire_shutdown_leases(&self) -> Result<()> {
-        self.conn.execute("UPDATE worker_leases SET expires_at=unixepoch()-1 WHERE job_id IN (SELECT id FROM jobs WHERE state IN ('RUNNING','VERIFYING'))",[])?;
+    /// Marks active leases as shutdown-interrupted so recovery refunds their attempt.
+    /// Call only after all workers have stopped.
+    pub fn expire_shutdown_leases(&self) -> Result<()> {
+        self.conn.execute("UPDATE worker_leases SET expires_at=unixepoch()-1,interrupted=1 WHERE job_id IN (SELECT id FROM jobs WHERE state IN ('RUNNING','VERIFYING'))",[])?;
         Ok(())
+    }
+
+    pub(crate) fn release_interrupted(&self, id: &str, owner: &str) -> Result<bool> {
+        let n = self.conn.execute(
+            "UPDATE worker_leases SET expires_at=unixepoch()-1,interrupted=1
+             WHERE job_id=?1 AND owner=?2 AND expires_at>unixepoch()
+               AND EXISTS (SELECT 1 FROM jobs WHERE id=?1 AND worker=?2 AND state IN ('RUNNING','VERIFYING'))",
+            params![id, owner],
+        )?;
+        Ok(n == 1)
     }
     pub fn renew_lease(&self, id: &str, owner: &str, ttl: i64) -> Result<()> {
         ensure!((10..=3600).contains(&ttl), "invalid lease TTL");
@@ -557,7 +579,7 @@ impl Queue {
             .conn
             .transaction_with_behavior(TransactionBehavior::Immediate)?;
 
-        let changed = tx.execute(
+        let non_interrupted = tx.execute(
             "UPDATE jobs
              SET state='RECOVERING',
                  worker=NULL,
@@ -569,9 +591,28 @@ impl Queue {
                    WHERE l.job_id=jobs.id
                      AND l.owner=jobs.worker
                      AND l.expires_at<=unixepoch()
+                     AND l.interrupted=0
                )",
             [],
         )?;
+        let interrupted = tx.execute(
+            "UPDATE jobs
+             SET state='RECOVERING',
+                 worker=NULL,
+                 attempts=MAX(0,attempts-1),
+                 error='Interrupted by shutdown',
+                 updated_at=unixepoch()
+             WHERE state IN ('RUNNING','VERIFYING')
+               AND EXISTS (
+                   SELECT 1 FROM worker_leases l
+                   WHERE l.job_id=jobs.id
+                     AND l.owner=jobs.worker
+                     AND l.expires_at<=unixepoch()
+                     AND l.interrupted=1
+               )",
+            [],
+        )?;
+        let changed = non_interrupted + interrupted;
 
         tx.execute(
             "DELETE FROM worker_leases
@@ -687,6 +728,8 @@ impl Queue {
                  error=CASE
                      WHEN attempts>=?2
                          THEN 'Recovery attempt limit reached'
+                     WHEN error='Interrupted by shutdown'
+                         THEN 'Interrupted by shutdown'
                      ELSE NULL
                  END,
                  updated_at=unixepoch()

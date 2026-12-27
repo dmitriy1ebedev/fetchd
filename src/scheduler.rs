@@ -19,6 +19,7 @@ pub struct SchedulerReport {
     pub worker_errors: u64,
     pub recovery_errors: u64,
     pub aborted: usize,
+    pub interrupted: usize,
 }
 fn record(result: Result<Result<Outcome>, tokio::task::JoinError>, report: &mut SchedulerReport) {
     match result {
@@ -31,6 +32,10 @@ fn record(result: Result<Result<Outcome>, tokio::task::JoinError>, report: &mut 
             tracing::warn!(job_id=%id,"job failed");
         }
         Ok(Ok(Outcome::Controlled(id))) => tracing::info!(job_id=%id,"job controlled"),
+        Ok(Ok(Outcome::Interrupted(id))) => {
+            report.interrupted += 1;
+            tracing::info!(job_id=%id,"job interrupted by shutdown; attempt refunded on recovery");
+        }
         Ok(Ok(Outcome::Idle)) => report.idle += 1,
         _ => {
             report.worker_errors += 1;
@@ -171,7 +176,7 @@ pub async fn run_scheduler_observed(
                     let limit=limit.min(governor.memory_limit(&config.resources,config.concurrency,pressure));
                     let spawn=ready.min(limit.saturating_sub(workers.len()));
                     for _ in 0..spawn {
-                        let worker=Worker::new(db.clone(),config.lease_seconds,Duration::from_secs(config.transfer_timeout_seconds))?.with_max_attempts(config.max_attempts)?.with_segments(config.segment_parallel)?;
+                        let worker=Worker::new(db.clone(),config.lease_seconds,Duration::from_secs(config.transfer_timeout_seconds))?.with_max_attempts(config.max_attempts)?.with_segments(config.segment_parallel)?.with_shutdown(shutdown.clone());
                         workers.spawn(async move { worker.run_once().await });
                     }
                 }
@@ -199,7 +204,7 @@ pub async fn run_scheduler_observed(
     if let Some(task) = recovery.take() {
         record_recovery(task.await, &mut report);
     }
-    if report.aborted > 0 {
+    if report.aborted > 0 || report.interrupted > 0 {
         crate::queue::Queue::open(&db)?.expire_shutdown_leases()?;
         record_recovery(
             recovery_task(db.clone(), config.max_attempts).await,

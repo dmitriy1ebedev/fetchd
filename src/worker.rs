@@ -1,6 +1,7 @@
 use crate::{queue::Queue, transport};
 use anyhow::{Context, Result, ensure};
 use std::{path::PathBuf, time::Duration};
+use tokio::sync::watch;
 
 #[derive(Debug, PartialEq, Eq)]
 pub enum Outcome {
@@ -8,6 +9,7 @@ pub enum Outcome {
     Completed(String),
     Failed(String),
     Controlled(String),
+    Interrupted(String),
 }
 
 pub struct Worker {
@@ -16,6 +18,8 @@ pub struct Worker {
     timeout: Duration,
     max_attempts: i64,
     segment_parallel: usize,
+    shutdown: watch::Receiver<bool>,
+    _shutdown_tx: Option<watch::Sender<bool>>,
 }
 
 impl Worker {
@@ -23,6 +27,7 @@ impl Worker {
         ensure!((30..=3600).contains(&lease_ttl), "invalid worker lease TTL");
 
         ensure!(!timeout.is_zero(), "invalid worker timeout");
+        let (tx, rx) = watch::channel(false);
 
         Ok(Self {
             database,
@@ -30,6 +35,8 @@ impl Worker {
             timeout,
             max_attempts: 1,
             segment_parallel: 1,
+            shutdown: rx,
+            _shutdown_tx: Some(tx),
         })
     }
 
@@ -43,7 +50,15 @@ impl Worker {
         self.segment_parallel = n;
         Ok(self)
     }
+    pub fn with_shutdown(mut self, shutdown: watch::Receiver<bool>) -> Self {
+        self.shutdown = shutdown;
+        self._shutdown_tx = None;
+        self
+    }
     pub async fn run_once(&self) -> Result<Outcome> {
+        if *self.shutdown.borrow() {
+            return Ok(Outcome::Idle);
+        }
         let mut queue = if self.database.exists() {
             Queue::open_existing(&self.database)?
         } else {
@@ -83,6 +98,7 @@ impl Worker {
             *last = Some(std::time::Instant::now());
             Ok(())
         };
+        let mut shutdown = self.shutdown.clone();
         let mut progress_tick = tokio::time::interval(Duration::from_secs(1));
         progress_tick.set_missed_tick_behavior(tokio::time::MissedTickBehavior::Delay);
         let mut partial = destination.as_os_str().to_os_string();
@@ -147,6 +163,13 @@ impl Worker {
         let mut last_sample = (job.downloaded, std::time::Instant::now());
         let result = loop {
             tokio::select! {
+                biased;
+                changed = shutdown.changed() => {
+                    if changed.is_err() || *self.shutdown.borrow() {
+                        let _ = queue.release_interrupted(&job.id, owner);
+                        return Ok(Outcome::Interrupted(job.id.clone()));
+                    }
+                }
                 result = &mut transfer => {
                     break result;
                 }

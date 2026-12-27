@@ -232,8 +232,14 @@ async fn bounded_shutdown_requeues_without_lease_wait() {
         .unwrap()
         .unwrap()
         .unwrap();
-    assert_eq!(report.aborted, 1);
-    assert_eq!(q.get(&id).unwrap().unwrap().state, "QUEUED");
+    assert_eq!(report.interrupted, 1);
+    assert_eq!(report.aborted, 0);
+    let job = q.get(&id).unwrap().unwrap();
+    assert_eq!(job.state, "QUEUED");
+    assert_eq!(
+        job.attempts, 0,
+        "shutdown interruption must refund the attempt"
+    );
     assert!(DaemonGuard::acquire(dir.path()).is_ok());
     server.abort();
 }
