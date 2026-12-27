@@ -2,7 +2,7 @@ use crate::queue::{NewJob, Queue};
 use axum::{
     Json, Router,
     extract::{DefaultBodyLimit, Path, Query, Request, State},
-    http::StatusCode,
+    http::{HeaderMap, StatusCode},
     middleware::{self, Next},
     response::{IntoResponse, Response},
     routing::get,
@@ -37,18 +37,71 @@ fn retry_at(j: &crate::queue::Job) -> Option<i64> {
         .as_secs() as i64;
     (j.state == "RETRY_WAIT" && j.updated_at > now).then_some(j.updated_at)
 }
-async fn auth(State(s): State<Api>, r: Request, n: Next) -> Response {
-    let valid = r
-        .headers()
+pub fn bearer_valid(headers: &HeaderMap, hash: &[u8; 32]) -> bool {
+    headers
         .get("authorization")
         .and_then(|v| v.to_str().ok())
         .and_then(|v| v.strip_prefix("Bearer "))
         .is_some_and(|v| {
             let h: [u8; 32] = Sha256::digest(v.as_bytes()).into();
-            bool::from(h.ct_eq(&s.token_hash))
-        });
-    if !valid {
+            bool::from(h.ct_eq(hash))
+        })
+}
+
+fn host_bare(host: &str) -> String {
+    let host = host.rsplit_once('@').map_or(host, |(_, h)| h);
+    let bare = if let Some(inside) = host
+        .strip_prefix('[')
+        .and_then(|h| h.split_once(']').map(|(a, _)| a))
+    {
+        inside
+    } else if let Some((h, port)) = host.rsplit_once(':') {
+        if port.bytes().all(|b| b.is_ascii_digit()) {
+            h
+        } else {
+            host
+        }
+    } else {
+        host
+    };
+    bare.to_ascii_lowercase()
+}
+
+fn host_matches(host: &str) -> bool {
+    let bare = host_bare(host);
+    let allowed = std::env::var("FETCHD_ALLOWED_HOSTS").unwrap_or_default();
+    let mut extra = allowed
+        .split(',')
+        .map(str::trim)
+        .filter(|v| !v.is_empty())
+        .map(host_bare);
+    matches!(bare.as_str(), "localhost" | "127.0.0.1" | "::1") || extra.any(|v| v == bare)
+}
+
+pub fn host_allowed(headers: &HeaderMap) -> bool {
+    if let Some(host) = headers.get("host").and_then(|v| v.to_str().ok())
+        && !host_matches(host)
+    {
+        return false;
+    }
+    if let Some(origin) = headers.get("origin").and_then(|v| v.to_str().ok()) {
+        let Ok(url) = reqwest::Url::parse(origin) else {
+            return false;
+        };
+        if !matches!(url.scheme(), "http" | "https") || !host_matches(url.host_str().unwrap_or(""))
+        {
+            return false;
+        }
+    }
+    true
+}
+
+async fn auth(State(s): State<Api>, r: Request, n: Next) -> Response {
+    if !bearer_valid(r.headers(), &s.token_hash) {
         return reply(StatusCode::UNAUTHORIZED, json!({"error":"unauthorized"}));
+    }
+    if !host_allowed(r.headers()) {
+        return reply(StatusCode::FORBIDDEN, json!({"error":"forbidden host"}));
     }
     n.run(r).await
 }
@@ -65,7 +118,7 @@ async fn db<T: Send + 'static>(
     })
     .await?
 }
-pub fn load_api(database: PathBuf, root: PathBuf, token_file: PathBuf) -> anyhow::Result<Api> {
+pub fn load_token_hash(token_file: PathBuf) -> anyhow::Result<[u8; 32]> {
     use anyhow::ensure;
     use std::{
         fs::OpenOptions,
@@ -92,6 +145,13 @@ pub fn load_api(database: PathBuf, root: PathBuf, token_file: PathBuf) -> anyhow
         token.len() == 64 && token.bytes().all(|b| b.is_ascii_hexdigit()),
         "invalid token"
     );
+    Ok(Sha256::digest(token.as_bytes()).into())
+}
+
+pub fn load_api(database: PathBuf, root: PathBuf, token_file: PathBuf) -> anyhow::Result<Api> {
+    use anyhow::ensure;
+    use std::os::unix::fs::MetadataExt;
+    let token_hash = load_token_hash(token_file)?;
     let root = std::fs::canonicalize(root)?;
     let m = std::fs::metadata(&root)?;
     ensure!(
@@ -101,7 +161,7 @@ pub fn load_api(database: PathBuf, root: PathBuf, token_file: PathBuf) -> anyhow
     Ok(Api {
         database,
         root,
-        token_hash: Sha256::digest(token.as_bytes()).into(),
+        token_hash,
     })
 }
 async fn show(State(s): State<Api>, Path(id): Path<String>) -> Response {

@@ -12,6 +12,7 @@ Status: implemented; experimental daemon.
 - `fetchctl` defaults: token from `--token-file` or `FETCHD_TOKEN_FILE`, else `/Users/dmitriy/server/fetchd/token` (fallback `/Users/dmitriy/AI-Server/fetchd/token`); port from `--port` or `FETCHD_PORT` (default 8765).
 - `fetchctl wait <id> [--poll-ms 1000] [--timeout-secs 0]` polls until `COMPLETED`/`FAILED`/`CANCELLED`; exits non-zero on failure/timeout.
 - Validation failures return `{"error":"invalid job","reason":"..."}` with an actionable reason; job responses include `retry_at` (Unix deadline for `RETRY_WAIT`, `null` otherwise).
+- Every API route, including the optional TorrServer-compatible torrent/media routes, requires the same bearer token and enforces a Host/Origin allowlist (`localhost`, `127.0.0.1`, `::1` by default; extend via `FETCHD_ALLOWED_HOSTS`). Non-loopback binding is refused without `FETCHD_ALLOW_LAN=1`; authentication still applies.
 - No arbitrary filesystem access, token disclosure or unrestricted remote URL access.
 - Isolated integration tests before production installation.
 - Production publication fencing, shutdown bounds and retry policy remain acceptance gates.

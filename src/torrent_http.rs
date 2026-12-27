@@ -1,9 +1,10 @@
-use crate::torrent::TorrentCore;
+use crate::{api, torrent::TorrentCore};
 use axum::{
     Json, Router,
     body::Body,
-    extract::{Path, Query, State},
+    extract::{Path, Query, Request as HttpRequest, State},
     http::{HeaderMap, StatusCode},
+    middleware::{self, Next},
     response::{IntoResponse, Response},
     routing::{get, post},
 };
@@ -19,6 +20,16 @@ use tokio::{
 struct Media {
     core: Arc<TorrentCore>,
     entries: Arc<RwLock<HashMap<String, Arc<ManagedTorrent>>>>,
+}
+
+async fn guard(State(hash): State<[u8; 32]>, r: HttpRequest, n: Next) -> Response {
+    if !api::bearer_valid(r.headers(), &hash) {
+        return error(StatusCode::UNAUTHORIZED, "unauthorized");
+    }
+    if !api::host_allowed(r.headers()) {
+        return error(StatusCode::FORBIDDEN, "forbidden host");
+    }
+    n.run(r).await
 }
 #[derive(Deserialize)]
 struct Request {
@@ -276,7 +287,7 @@ async fn stream(
     let id = q.get("index").and_then(|v| v.parse().ok()).unwrap_or(1);
     serve(s, hash, id, headers).await
 }
-pub fn router(core: Arc<TorrentCore>) -> Router {
+pub fn router(core: Arc<TorrentCore>, token_hash: [u8; 32]) -> Router {
     Router::new()
         .route("/echo", get(|| async { "fetchd-experimental" }))
         .route("/torrents", post(torrents))
@@ -287,6 +298,7 @@ pub fn router(core: Arc<TorrentCore>) -> Router {
         .route("/play/{hash}/{id}", get(play))
         .route("/stream", get(stream))
         .route("/stream/{*fname}", get(stream))
+        .layer(middleware::from_fn_with_state(token_hash, guard))
         .with_state(Media {
             core,
             entries: Default::default(),
@@ -484,7 +496,8 @@ mod multipart_tcp_acceptance {
             sh.wait_until_completed().await?;
             let peer=server.listen_addr().unwrap();
             let core = Arc::new(TorrentCore::new(client.path().into()).await?.with_test_peers(vec![peer]));
-            let app=router(core.clone());
+            const TEST_TOKEN: &str = "0123456789abcdef0123456789abcdef0123456789abcdef0123456789abcdef";
+            let app=router(core.clone(),Sha256::digest(TEST_TOKEN.as_bytes()).into());
             let listener=tokio::net::TcpListener::bind("127.0.0.1:0").await?;
             let base=format!("http://{}",listener.local_addr()?);
             let task=tokio::spawn(async move{axum::serve(listener,app).await});
@@ -494,6 +507,7 @@ mod multipart_tcp_acceptance {
             body.extend(meta.clone());
             body.extend(format!("\r\n--{boundary}--\r\n").as_bytes());
             let response=http.post(format!("{base}/torrent/upload"))
+                .bearer_auth(TEST_TOKEN)
                 .header("content-type",format!("multipart/form-data; boundary={boundary}"))
                 .body(body).send().await?;
             let code=response.status();
@@ -527,23 +541,24 @@ mod multipart_tcp_acceptance {
             let before=h.stats().progress_bytes;
             println!("BEFORE_HTTP_BYTES={before}");
             let response=http.get(format!("{base}/play/{hash}/1"))
+                .bearer_auth(TEST_TOKEN)
                 .header("range","bytes=65530-65600").send().await?;
             assert_eq!(response.status().as_u16(),206);
             assert_eq!(&response.bytes().await?[..],&original[65530..65601]);
             println!("TCP_RANGE=PASS");
-            let response=http.get(format!("{base}/stream?link={hash}&index=1&play")).send().await?;
+            let response=http.get(format!("{base}/stream?link={hash}&index=1&play")).bearer_auth(TEST_TOKEN).send().await?;
             assert_eq!(response.status().as_u16(),200);
             assert_eq!(&response.bytes().await?[..],&original[..]);
             println!("TCP_FULL_SHA256=PASS");
-            let response=http.head(format!("{base}/play/{hash}/1")).send().await?;
+            let response=http.head(format!("{base}/play/{hash}/1")).bearer_auth(TEST_TOKEN).send().await?;
             assert_eq!(response.status().as_u16(),200);
             assert_eq!(response.headers()["content-length"].to_str()?.parse::<usize>()?,original.len());
             println!("HEAD=PASS");
-            let response=http.post(format!("{base}/torrents")).json(&json!({"action":"get","hash":hash})).send().await?;
+            let response=http.post(format!("{base}/torrents")).bearer_auth(TEST_TOKEN).json(&json!({"action":"get","hash":hash})).send().await?;
             let stats:Value=response.json().await?;
             assert!(stats.get("download_speed").is_some() && stats.get("upload_speed").is_some());
             println!("STATS=PASS");
-            let response=http.post(format!("{base}/torrents")).json(&json!({"action":"rem","hash":hash})).send().await?;
+            let response=http.post(format!("{base}/torrents")).bearer_auth(TEST_TOKEN).json(&json!({"action":"rem","hash":hash})).send().await?;
             assert_eq!(response.status().as_u16(),200);
             assert_eq!(std::fs::read(client.path().join("fixture.bin"))?,original);
             println!("SAFE_REMOVE=PASS");
