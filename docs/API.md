@@ -8,7 +8,9 @@ Status: implemented; experimental daemon.
 - GET /api/v1/health (liveness/version), GET /api/v1/status (queue/lease/recovery summary), GET /api/v1/jobs, GET /api/v1/jobs/{id}.
 - POST /api/v1/jobs with idempotency key and validated destination.
 - Explicit cancel, retry, pause, resume and priority transitions; unsupported transitions must fail safely.
-- CLI commands health, status, list, add, show, cancel, retry, pause, resume, priority.
+- CLI commands health, status, list, add, show, cancel, retry, pause, resume, priority, wait.
+- `fetchctl` defaults: token from `--token-file` or `FETCHD_TOKEN_FILE`, else `/Users/dmitriy/server/fetchd/token` (fallback `/Users/dmitriy/AI-Server/fetchd/token`); port from `--port` or `FETCHD_PORT` (default 8765).
+- `fetchctl wait <id> [--poll-ms 1000] [--timeout-secs 0]` polls until `COMPLETED`/`FAILED`/`CANCELLED`; exits non-zero on failure/timeout.
 - Validation failures return `{"error":"invalid job","reason":"..."}` with an actionable reason; job responses include `retry_at` (Unix deadline for `RETRY_WAIT`, `null` otherwise).
 - No arbitrary filesystem access, token disclosure or unrestricted remote URL access.
 - Isolated integration tests before production installation.
