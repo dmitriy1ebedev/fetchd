@@ -17,8 +17,10 @@ Status: implemented; experimental daemon.
 - Isolated integration tests before production installation.
 - Production publication fencing, shutdown bounds and retry policy remain acceptance gates.
 
-### Trusted-agent mode
-In explicit trusted-agent mode, expected_size and sha256 may be omitted.
+### Trusted-agent mode and SSRF policy
+In explicit trusted-agent mode (`FETCHD_NETWORK_MODE=trusted-agent`), expected_size and sha256 may be omitted.
 A completed download without an expected SHA256 is not source-authenticated.
 The transport computes a local digest; job detail exposes persisted computed_sha256. Unknown-size downloads use sequential
 transport. Interrupted downloads without an expected digest restart safely.
+
+Trusted-agent allows public `http(s)` sources but denies loopback, private, link-local, CGNAT and cloud-metadata targets by default, both at admission (`allowed_source`), after DNS resolution (`SafeDnsResolver`) and across redirects (`redirect_allowed`; HTTPS downgrade and credential-host escapes stay blocked). Explicitly allow internal hosts with a comma-separated `FETCHD_ALLOWED_SOURCE_HOSTS` (exact host match, e.g. `127.0.0.1,localhost`); resolved addresses are still checked unless the host is explicitly listed. Non-trusted mode keeps its legacy `http://127.0.0.1:<port>` fixture-only policy.

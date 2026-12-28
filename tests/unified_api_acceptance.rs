@@ -11,7 +11,14 @@ use tokio::{
 };
 #[tokio::test]
 async fn api_scheduler_download() {
+    // Preserve local fixture flow under the new SSRF default-deny policy.
+    unsafe {
+        std::env::set_var("FETCHD_ALLOWED_SOURCE_HOSTS", "127.0.0.1");
+    }
     exercise("http").await;
+    unsafe {
+        std::env::remove_var("FETCHD_ALLOWED_SOURCE_HOSTS");
+    }
 }
 #[tokio::test]
 #[ignore = "requires trusted-agent mode and installed adapters"]

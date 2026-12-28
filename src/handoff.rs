@@ -15,10 +15,10 @@ pub async fn range_eligible(raw: &str, size: u64) -> Result<bool> {
     if size < 8 * 1024 * 1024 {
         return Ok(false);
     }
-    let c = Client::builder()
-        .redirect(crate::credentials::redirect_policy())
-        .timeout(std::time::Duration::from_secs(10))
-        .build()?;
+    let c = crate::credentials::apply_source_policy(
+        Client::builder().timeout(std::time::Duration::from_secs(10)),
+    )
+    .build()?;
     let r = c
         .get(u)
         .header(header::RANGE, "bytes=0-0")

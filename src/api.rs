@@ -428,10 +428,16 @@ pub fn allowed_source(raw: &str, trusted_agent: bool) -> bool {
     let Ok(u) = crate::source::Source::Http(raw.into()).resolve() else {
         return false;
     };
+    let Some(host) = u.host_str() else {
+        return false;
+    };
     if trusted_agent {
-        return true;
+        // Trusted-agent allows remote/public http(s) sources, but blocks private/loopback/metadata
+        // targets by default. Explicit allowlist is required for internal endpoints.
+        return crate::credentials::source_host_allowed(host, true);
     }
-    u.scheme() == "http" && u.host_str() == Some("127.0.0.1") && u.port().is_some()
+    // Non-trusted mode: local loopback fixtures only, explicit port, no private-source allowlist bypass.
+    u.scheme() == "http" && host == "127.0.0.1" && u.port().is_some()
 }
 
 #[cfg(test)]

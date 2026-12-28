@@ -425,13 +425,14 @@ pub(crate) async fn download_controlled(
     FileExt::try_lock_exclusive(&lock)
         .map_err(|_| anyhow::anyhow!("destination already locked"))?;
 
-    let client = Client::builder()
-        .user_agent(format!("fetch/{VERSION}"))
-        .connect_timeout(Duration::from_secs(30))
-        .read_timeout(Duration::from_secs(60))
-        .timeout(Duration::from_secs(6 * 3600))
-        .redirect(crate::credentials::redirect_policy())
-        .build()?;
+    let client = crate::credentials::apply_source_policy(
+        Client::builder()
+            .user_agent(format!("fetch/{VERSION}"))
+            .connect_timeout(Duration::from_secs(30))
+            .read_timeout(Duration::from_secs(60))
+            .timeout(Duration::from_secs(6 * 3600)),
+    )
+    .build()?;
 
     for attempt in 1..=retries {
         println!("ATTEMPT {attempt}/{retries}");

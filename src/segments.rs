@@ -237,12 +237,13 @@ pub async fn download_with_progress(
         "insufficient disk space"
     );
     progress.store(size - pending, std::sync::atomic::Ordering::Relaxed);
-    let client = reqwest::Client::builder()
-        .redirect(crate::credentials::redirect_policy())
-        .connect_timeout(std::time::Duration::from_secs(30))
-        .read_timeout(std::time::Duration::from_secs(60))
-        .timeout(std::time::Duration::from_secs(21600))
-        .build()?;
+    let client = crate::credentials::apply_source_policy(
+        reqwest::Client::builder()
+            .connect_timeout(std::time::Duration::from_secs(30))
+            .read_timeout(std::time::Duration::from_secs(60))
+            .timeout(std::time::Duration::from_secs(21600)),
+    )
+    .build()?;
     let mut transfers = stream::iter(ranges)
         .map(|(index, start, end)| {
             let client = client.clone();
