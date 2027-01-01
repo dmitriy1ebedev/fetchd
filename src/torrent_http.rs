@@ -2,14 +2,14 @@ use crate::{api, torrent::TorrentCore};
 use axum::{
     Json, Router,
     body::Body,
-    extract::{Path, Query, Request as HttpRequest, State},
+    extract::{FromRequest, Path, Query, Request as HttpRequest, State},
     http::{HeaderMap, StatusCode},
     middleware::{self, Next},
     response::{IntoResponse, Response},
     routing::{get, post},
 };
 use librqbit::ManagedTorrent;
-use serde::Deserialize;
+use serde::{Deserialize, de::DeserializeOwned};
 use serde_json::{Value, json};
 use std::{collections::HashMap, sync::Arc, time::Duration};
 #[cfg(test)]
@@ -126,6 +126,35 @@ struct ImportRequest {
 }
 fn error(code: StatusCode, msg: &str) -> Response {
     (code, Json(json!({"error":msg}))).into_response()
+}
+
+/// TorrServer-compatible JSON extractor: parses the request body as JSON
+/// regardless of the Content-Type header (parity with gin's ShouldBindJSON
+/// in TorrServer). Lampa sends JSON-string bodies through jQuery with the
+/// default `application/x-www-form-urlencoded; charset=UTF-8` content type
+/// on every compat POST; axum's strict `Json` extractor rejected those with
+/// 415 and broke the entire TV client flow (owner blocker, 2027-01-01).
+/// Malformed JSON still answers 400. The main API keeps strict `Json`.
+struct CompatJson<T>(T);
+
+/// Same 2 MiB default as axum's `Json` extractor.
+const COMPAT_JSON_MAX_BODY: usize = 2 * 1024 * 1024;
+
+impl<T, S> FromRequest<S> for CompatJson<T>
+where
+    T: DeserializeOwned,
+    S: Send + Sync,
+{
+    type Rejection = Response;
+
+    async fn from_request(req: HttpRequest, _state: &S) -> Result<Self, Self::Rejection> {
+        let bytes = axum::body::to_bytes(req.into_body(), COMPAT_JSON_MAX_BODY)
+            .await
+            .map_err(|_| error(StatusCode::BAD_REQUEST, "invalid request body"))?;
+        serde_json::from_slice(&bytes)
+            .map(CompatJson)
+            .map_err(|e| error(StatusCode::BAD_REQUEST, &format!("invalid JSON: {e}")))
+    }
 }
 fn status(h: &ManagedTorrent, title: Option<&str>) -> Value {
     let s = h.stats();
@@ -300,7 +329,7 @@ async fn upload(
         _ => Json(json!(items)).into_response(),
     }
 }
-async fn torrents(State(s): State<Media>, Json(r): Json<Request>) -> Response {
+async fn torrents(State(s): State<Media>, CompatJson(r): CompatJson<Request>) -> Response {
     match r.action.as_str() {
         "list" => {
             let titles = s.titles.lock().unwrap_or_else(|e| e.into_inner()).clone();
@@ -392,7 +421,10 @@ async fn torrents(State(s): State<Media>, Json(r): Json<Request>) -> Response {
 /// Authenticated tracker import: fetch a .torrent URL from an allowlisted
 /// site using the owner's installed cookie session, then register it.
 /// Requires a daemon state dir; cookies never leave the fetch client.
-async fn torrent_import(State(s): State<Media>, Json(r): Json<ImportRequest>) -> Response {
+async fn torrent_import(
+    State(s): State<Media>,
+    CompatJson(r): CompatJson<ImportRequest>,
+) -> Response {
     let Some(state_dir) = s.state_dir.as_ref() else {
         return error(StatusCode::NOT_IMPLEMENTED, "tracker accounts unavailable");
     };
@@ -822,7 +854,7 @@ struct SettingsRequest {
 /// (`Torserver.connected`) fails with "TorrServer не запущен" unless the
 /// reply defines `CacheSize`. The value is the nominal TorrServer default;
 /// fetchd has no configurable io-cache knob (documented deviation).
-async fn settings(Json(r): Json<SettingsRequest>) -> Response {
+async fn settings(CompatJson(r): CompatJson<SettingsRequest>) -> Response {
     match r.action.as_str() {
         "get" => Json(json!({
             "CacheSize": 67_108_864_i64,
@@ -844,7 +876,7 @@ struct CacheRequest {
 /// TorrServer-compatible `POST /cache`. The Lampa player info panel reads
 /// `Readers`/`Pieces` directly, so the reply always carries reader-safe
 /// empty containers; fetchd has no piece-cache layer to report on.
-async fn cache(State(s): State<Media>, Json(r): Json<CacheRequest>) -> Response {
+async fn cache(State(s): State<Media>, CompatJson(r): CompatJson<CacheRequest>) -> Response {
     if r.action != "get" {
         return error(StatusCode::BAD_REQUEST, "unsupported action");
     }
@@ -893,7 +925,7 @@ fn persist_viewed(s: &Media, entries: &[ViewedEntry]) {
 
 /// TorrServer-compatible `POST /viewed` (set/list/rem): resume playback
 /// positions per torrent+file index.
-async fn viewed(State(s): State<Media>, Json(r): Json<ViewedRequest>) -> Response {
+async fn viewed(State(s): State<Media>, CompatJson(r): CompatJson<ViewedRequest>) -> Response {
     let filter_hash = r.hash.clone();
     let mut guard = s.viewed.lock().await;
     match r.action.as_str() {
@@ -3524,6 +3556,48 @@ mod lampa_compat_acceptance {
             serde_json::from_slice(&raw)?
         };
         Ok((status, v))
+    }
+
+    /// Lampa on TV posts jQuery's default content type
+    /// (`application/x-www-form-urlencoded`) with a JSON string body on every
+    /// compat endpoint. TorrServer (gin ShouldBindJSON) parses JSON regardless
+    /// of Content-Type; axum's Json extractor answered 415 and broke the whole
+    /// client flow (owner blocker 2027-01-01, stand access log: POST /settings
+    /// 415). The compat surface must accept any content type.
+    #[tokio::test]
+    async fn compat_json_accepts_form_content_type() -> anyhow::Result<()> {
+        let client = tempfile::tempdir()?;
+        let core = Arc::new(TorrentCore::new(client.path().join("core")).await?);
+        let st = state(core);
+        let app = Router::new()
+            .route("/settings", post(settings))
+            .route("/torrents", post(torrents))
+            .with_state(st.clone());
+        for (uri, body) in [
+            ("/settings", json!({"action":"get"})),
+            ("/torrents", json!({"action":"list"})),
+        ] {
+            let req = axum::http::Request::builder()
+                .method("POST")
+                .uri(uri)
+                .header(
+                    "content-type",
+                    "application/x-www-form-urlencoded; charset=UTF-8",
+                )
+                .body(Body::from(body.to_string()))?;
+            let resp = app.clone().oneshot(req).await?;
+            assert_eq!(
+                resp.status(),
+                StatusCode::OK,
+                "jQuery content type must be tolerated on {uri}"
+            );
+            let raw = to_bytes(resp.into_body(), usize::MAX).await?;
+            let v: Value = serde_json::from_slice(&raw)?;
+            if uri == "/settings" {
+                assert!(v.get("CacheSize").is_some(), "CacheSize required: {v}");
+            }
+        }
+        Ok(())
     }
 
     #[tokio::test]
