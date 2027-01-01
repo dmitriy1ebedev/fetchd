@@ -37,7 +37,16 @@ fn retry_at(j: &crate::queue::Job) -> Option<i64> {
         .as_secs() as i64;
     (j.state == "RETRY_WAIT" && j.updated_at > now).then_some(j.updated_at)
 }
+/// LAN test-mode opt-in: when FETCHD_ANONYMOUS=1 the daemon skips credential
+/// checks entirely (loopback-bound instance behind an explicit proxy).
+fn anonymous_enabled(value: &str) -> bool {
+    value == "1"
+}
+
 pub fn bearer_valid(headers: &HeaderMap, hash: &[u8; 32]) -> bool {
+    if anonymous_enabled(&std::env::var("FETCHD_ANONYMOUS").unwrap_or_default()) {
+        return true;
+    }
     let Some(value) = headers.get("authorization").and_then(|v| v.to_str().ok()) else {
         return false;
     };
@@ -488,6 +497,14 @@ pub fn allowed_source(raw: &str, trusted_agent: bool) -> bool {
 #[cfg(test)]
 mod native_metrics_tests {
     use super::*;
+
+    #[test]
+    fn anonymous_flag_parses_explicitly() {
+        assert!(anonymous_enabled("1"));
+        assert!(!anonymous_enabled(""));
+        assert!(!anonymous_enabled("0"));
+        assert!(!anonymous_enabled("true"));
+    }
 
     #[test]
     fn credentials_accept_bearer_and_basic() {
