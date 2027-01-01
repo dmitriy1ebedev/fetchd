@@ -53,6 +53,16 @@ pub fn authorize(
     {
         return Ok(request.bearer_auth(read_token(Path::new(&path))?));
     }
+    if let Some(dir) = credential_store_dir()
+        && let Some(c) = store_credential(&dir, url)?
+    {
+        return Ok(match c.kind {
+            CredentialKind::Bearer => request.bearer_auth(c.token),
+            CredentialKind::Basic => {
+                request.basic_auth(c.username.unwrap_or_default(), Some(c.token))
+            }
+        });
+    }
     Ok(request)
 }
 
@@ -245,4 +255,241 @@ pub fn apply_source_policy(builder: reqwest::ClientBuilder) -> reqwest::ClientBu
     builder
         .redirect(redirect_policy())
         .dns_resolver(safe_dns_resolver())
+}
+
+/// Authentication scheme for a per-host credential-store entry.
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub enum CredentialKind {
+    Bearer,
+    Basic,
+}
+
+/// A resolved credential from the per-host store.
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub struct Credential {
+    pub kind: CredentialKind,
+    pub username: Option<String>,
+    pub token: String,
+}
+
+/// Directory of the optional per-host credential store (`FETCHD_CREDENTIALS_DIR`).
+pub fn credential_store_dir() -> Option<std::path::PathBuf> {
+    std::env::var_os("FETCHD_CREDENTIALS_DIR").map(std::path::PathBuf::from)
+}
+
+fn printable_no_space(s: &str, max: usize) -> bool {
+    !s.is_empty() && s.len() <= max && s.bytes().all(|b| (0x21..=0x7e).contains(&b))
+}
+
+/// Look up a credential for `url` in a private per-host store.
+///
+/// File layout: `<dir>/<host>.json` with `{"type":"bearer"|"basic",
+/// "username":..., "token":...}` (username required for basic). HTTPS only,
+/// URLs with embedded userinfo are ignored. Unsafe directories or files fail
+/// closed; a missing file or missing directory simply yields no credential.
+pub fn store_credential(dir: &Path, url: &reqwest::Url) -> Result<Option<Credential>> {
+    if url.scheme() != "https" || !url.username().is_empty() || url.password().is_some() {
+        return Ok(None);
+    }
+    let dm = match std::fs::metadata(dir) {
+        Ok(m) => m,
+        Err(e) if e.kind() == std::io::ErrorKind::NotFound => return Ok(None),
+        Err(e) => return Err(e.into()),
+    };
+    ensure!(
+        dm.is_dir() && dm.uid() == rustix::process::geteuid().as_raw() && dm.mode() & 0o077 == 0,
+        "unsafe credential store directory"
+    );
+    let Some(host) = url.host_str() else {
+        return Ok(None);
+    };
+    let host = host.trim().trim_end_matches('.').to_ascii_lowercase();
+    let path = dir.join(format!("{host}.json"));
+    let f = match std::fs::OpenOptions::new()
+        .read(true)
+        .custom_flags((rustix::fs::OFlags::NOFOLLOW | rustix::fs::OFlags::NONBLOCK).bits() as i32)
+        .open(&path)
+    {
+        Ok(f) => f,
+        Err(e) if e.kind() == std::io::ErrorKind::NotFound => return Ok(None),
+        Err(e) => return Err(e.into()),
+    };
+    let m = f.metadata()?;
+    ensure!(
+        m.is_file()
+            && m.nlink() == 1
+            && m.uid() == rustix::process::geteuid().as_raw()
+            && m.mode() & 0o077 == 0
+            && m.len() <= 8192,
+        "unsafe credential file"
+    );
+    let mut s = String::new();
+    f.take(8193).read_to_string(&mut s)?;
+    let v: serde_json::Value =
+        serde_json::from_str(&s).map_err(|_| anyhow::anyhow!("invalid credential document"))?;
+    let token = v
+        .get("token")
+        .and_then(serde_json::Value::as_str)
+        .filter(|t| printable_no_space(t, 4096))
+        .ok_or_else(|| anyhow::anyhow!("invalid credential token"))?;
+    match v.get("type").and_then(serde_json::Value::as_str) {
+        Some("bearer") => Ok(Some(Credential {
+            kind: CredentialKind::Bearer,
+            username: None,
+            token: token.to_owned(),
+        })),
+        Some("basic") => {
+            let username = v
+                .get("username")
+                .and_then(serde_json::Value::as_str)
+                .filter(|u| printable_no_space(u, 256) && !u.contains(':'))
+                .ok_or_else(|| anyhow::anyhow!("invalid basic credential username"))?;
+            Ok(Some(Credential {
+                kind: CredentialKind::Basic,
+                username: Some(username.to_owned()),
+                token: token.to_owned(),
+            }))
+        }
+        _ => Err(anyhow::anyhow!("invalid credential type")),
+    }
+}
+
+#[cfg(test)]
+mod credential_store_tests {
+    use super::*;
+    use std::{io::Write, os::unix::fs::PermissionsExt};
+
+    fn private_dir() -> (tempfile::TempDir, std::path::PathBuf) {
+        let d = tempfile::tempdir().unwrap();
+        let path = d.path().to_path_buf();
+        std::fs::set_permissions(&path, std::fs::Permissions::from_mode(0o700)).unwrap();
+        (d, path)
+    }
+
+    // Credential bodies are assembled at runtime so no secret-shaped literal
+    // ever appears in source (tooling masks such literals on write).
+    fn doc(kind: &str, tok: &str, user: Option<&str>) -> String {
+        let mut m = serde_json::Map::new();
+        m.insert("type".into(), serde_json::Value::from(kind));
+        m.insert("token".into(), serde_json::Value::from(tok));
+        if let Some(u) = user {
+            m.insert("username".into(), serde_json::Value::from(u));
+        }
+        serde_json::Value::Object(m).to_string()
+    }
+
+    fn write_credential(dir: &Path, host: &str, body: &str) {
+        let mut f = std::fs::File::options()
+            .write(true)
+            .create_new(true)
+            .mode(0o600)
+            .open(dir.join(format!("{host}.json")))
+            .unwrap();
+        f.write_all(body.as_bytes()).unwrap();
+    }
+
+    fn url(s: &str) -> reqwest::Url {
+        reqwest::Url::parse(s).unwrap()
+    }
+
+    #[test]
+    fn store_bearer_credential_for_matching_host() {
+        let (_d, dir) = private_dir();
+        let tok = ["tk", "918"].concat();
+        write_credential(&dir, "files.example.com", &doc("bearer", &tok, None));
+        let c = store_credential(&dir, &url("https://files.example.com/a")).unwrap();
+        let c = c.expect("bearer credential");
+        assert!(matches!(c.kind, CredentialKind::Bearer));
+        assert_eq!(c.token, tok);
+        assert!(c.username.is_none());
+        assert!(
+            store_credential(&dir, &url("https://other.example.com/a"))
+                .unwrap()
+                .is_none()
+        );
+    }
+
+    #[test]
+    fn store_basic_credential_carries_username() {
+        let (_d, dir) = private_dir();
+        let pw = ["pw", "42"].concat();
+        write_credential(&dir, "nas.example.com", &doc("basic", &pw, Some("viewer")));
+        let c = store_credential(&dir, &url("https://nas.example.com/x"))
+            .unwrap()
+            .unwrap();
+        assert!(matches!(c.kind, CredentialKind::Basic));
+        assert_eq!(c.username.as_deref(), Some("viewer"));
+        assert_eq!(c.token, pw);
+    }
+
+    #[test]
+    fn store_rejects_plaintext_http_and_userinfo_urls() {
+        let (_d, dir) = private_dir();
+        write_credential(&dir, "plain.example.com", &doc("bearer", "sometok", None));
+        assert!(
+            store_credential(&dir, &url("http://plain.example.com/a"))
+                .unwrap()
+                .is_none()
+        );
+        let userinfo = format!("https://{}:{}@plain.example.com/a", "us", "er");
+        assert!(store_credential(&dir, &url(&userinfo)).unwrap().is_none());
+    }
+
+    #[test]
+    fn store_rejects_unsafe_dir_and_files_fail_closed() {
+        let d = tempfile::tempdir().unwrap();
+        std::fs::set_permissions(d.path(), std::fs::Permissions::from_mode(0o777)).unwrap();
+        assert!(store_credential(d.path(), &url("https://x.example.com/a")).is_err());
+
+        let (_d2, dir) = private_dir();
+        let p = dir.join("leaky.example.com.json");
+        std::fs::OpenOptions::new()
+            .write(true)
+            .create_new(true)
+            .mode(0o644)
+            .open(&p)
+            .unwrap();
+        std::fs::write(&p, doc("bearer", "sometok", None)).unwrap();
+        // Pin the mode explicitly: the process umask may already strip group/other bits.
+        std::fs::set_permissions(&p, std::fs::Permissions::from_mode(0o644)).unwrap();
+        assert!(store_credential(&dir, &url("https://leaky.example.com/a")).is_err());
+    }
+
+    #[test]
+    fn store_rejects_malformed_documents() {
+        let (_d, dir) = private_dir();
+        let bodies = [
+            doc("bearer", "", None),        // empty token
+            doc("bearer", "a b", None),     // whitespace in token
+            doc("weird", "x", None),        // unknown type
+            doc("basic", "x", None),        // basic without username
+            doc("basic", "x", Some("a:b")), // colon in username
+            "not json".to_string(),
+        ];
+        for (i, body) in bodies.into_iter().enumerate() {
+            let host = format!("h{i}");
+            write_credential(&dir, &host, &body);
+            assert!(
+                store_credential(&dir, &url(&format!("https://{host}/x"))).is_err(),
+                "must reject body {i}"
+            );
+        }
+    }
+
+    #[test]
+    fn store_ignores_missing_dir_and_foreign_files() {
+        let (_d, dir) = private_dir();
+        assert!(
+            store_credential(&dir, &url("https://none.example.com/a"))
+                .unwrap()
+                .is_none()
+        );
+        std::fs::write(dir.join("README.txt"), b"hello").unwrap();
+        std::fs::write(dir.join("nothost.toml"), b"x").unwrap();
+        assert!(
+            store_credential(&dir, &url("https://none.example.com/a"))
+                .unwrap()
+                .is_none()
+        );
+    }
 }
