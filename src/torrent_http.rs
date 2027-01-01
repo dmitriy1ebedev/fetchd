@@ -11,7 +11,11 @@ use axum::{
 use librqbit::ManagedTorrent;
 use serde::{Deserialize, de::DeserializeOwned};
 use serde_json::{Value, json};
-use std::{collections::HashMap, sync::Arc, time::Duration};
+use std::{
+    collections::{HashMap, HashSet},
+    sync::Arc,
+    time::Duration,
+};
 #[cfg(test)]
 use tokio::io::AsyncSeekExt;
 use tokio::{io::AsyncReadExt, sync::RwLock};
@@ -38,6 +42,11 @@ struct Media {
     pending: Arc<RwLock<HashMap<String, PendingInfo>>>,
     /// Explicit idle TTL override (tests); None = read from the environment.
     ttl: Option<Duration>,
+    /// Hashes added in seed mode (owner-provided files); the cleaner never
+    /// deletes their files, only the registry entry.
+    seeding: Arc<std::sync::Mutex<HashSet<String>>>,
+    /// Explicit delete-files override (tests); None = read FETCHD_DELETE_FILES.
+    delete_files: Option<bool>,
     /// Daemon state dir for tracker account cookie files; None disables
     /// authenticated tracker imports (docs/tracker-accounts.md).
     state_dir: Option<std::path::PathBuf>,
@@ -298,11 +307,15 @@ fn spawn_magnet_resolution(s: Media, hash: String, link: String, seed: bool) {
         match added {
             Ok(Ok(h)) => match s.pending.write().await.remove(&hash) {
                 Some(pi) => {
-                    register(&s, h, pi.title.as_deref()).await;
+                    register(&s, h, pi.title.as_deref(), seed).await;
                 }
                 None => {
                     tracing::info!("magnet resolved after drop; removing orphan");
-                    let _ = s.core.remove(&h).await;
+                    if seed || !delete_files_enabled(&s) {
+                        let _ = s.core.remove(&h).await;
+                    } else {
+                        let _ = s.core.remove_files(&h).await;
+                    }
                 }
             },
             Ok(Err(e)) => {
@@ -337,8 +350,14 @@ fn status(h: &ManagedTorrent, title: Option<&str>) -> Value {
     let files=h.with_metadata(|m|m.file_infos.iter().enumerate().map(|(i,f)|json!({"id":i+1,"path":f.relative_filename.to_string_lossy(),"length":f.len})).collect::<Vec<_>>()).unwrap_or_default();
     json!({"hash":h.info_hash().as_string(),"name":h.name(),"title":title.unwrap_or(h.name().as_deref().unwrap_or("")),"stat_string":s.state.to_string(),"download_speed":download_speed,"upload_speed":upload_speed,"uploaded_bytes":s.uploaded_bytes,"loaded_size":s.progress_bytes,"torrent_size":s.total_bytes,"file_stats":files})
 }
-async fn register(s: &Media, h: Arc<ManagedTorrent>, title: Option<&str>) -> Value {
+async fn register(s: &Media, h: Arc<ManagedTorrent>, title: Option<&str>, seed: bool) -> Value {
     let hash = h.info_hash().as_string();
+    if seed {
+        s.seeding
+            .lock()
+            .unwrap_or_else(|e| e.into_inner())
+            .insert(hash.clone());
+    }
     if let Some(t) = title {
         s.titles
             .lock()
@@ -355,6 +374,29 @@ async fn register(s: &Media, h: Arc<ManagedTorrent>, title: Option<&str>) -> Val
     touch_activity(s, &hash, 0);
     s.entries.write().await.insert(hash, h);
     v
+}
+
+/// Delete downloaded files when dropping/evicting. Default ON (owner
+/// 2027-01-01: the cache must not turn into a dump); FETCHD_DELETE_FILES=0
+/// restores the old keep-files behavior. Seed-mode torrents are exempt.
+fn delete_files_enabled(s: &Media) -> bool {
+    s.delete_files
+        .unwrap_or(std::env::var("FETCHD_DELETE_FILES").ok().as_deref() != Some("0"))
+}
+
+/// Drop a torrent from the session and, unless it seeds or deletion is
+/// disabled, its downloaded files as well.
+async fn drop_torrent(s: &Media, hash: &str, h: &Arc<ManagedTorrent>) -> anyhow::Result<()> {
+    let seeding = s
+        .seeding
+        .lock()
+        .unwrap_or_else(|e| e.into_inner())
+        .contains(hash);
+    if seeding || !delete_files_enabled(s) {
+        s.core.remove(h).await
+    } else {
+        s.core.remove_files(h).await
+    }
 }
 
 /// Idle TTL for registered torrents; an explicit `ttl` wins, then
@@ -393,9 +435,23 @@ async fn reap_idle(s: &Media) -> usize {
     };
     let mut evicted = 0;
     for hash in due {
-        let gone = s.entries.write().await.remove(&hash).is_some()
-            || s.pending.write().await.remove(&hash).is_some();
-        if gone {
+        let entry = s.entries.write().await.remove(&hash);
+        let pending_gone = s.pending.write().await.remove(&hash).is_some();
+        let was_seeding = s
+            .seeding
+            .lock()
+            .unwrap_or_else(|e| e.into_inner())
+            .remove(&hash);
+        if let Some(h) = &entry
+            && !was_seeding
+            && delete_files_enabled(s)
+        {
+            match s.core.remove_files(h).await {
+                Ok(()) => {}
+                Err(e) => tracing::warn!(error = %e, "idle torrent file cleanup failed"),
+            }
+        }
+        if entry.is_some() || pending_gone {
             s.activity
                 .lock()
                 .unwrap_or_else(|e| e.into_inner())
@@ -479,7 +535,7 @@ async fn upload(
         })
         .await;
         match added {
-            Ok(Ok(h)) => items.push(register(&s, h, None).await),
+            Ok(Ok(h)) => items.push(register(&s, h, None, seed).await),
             Ok(Err(e)) => {
                 tracing::warn!(error = %e, "torrent metainfo rejected");
                 return error(StatusCode::BAD_REQUEST, "torrent rejected");
@@ -554,10 +610,25 @@ async fn torrents(State(s): State<Media>, CompatJson(r): CompatJson<Request>) ->
             StatusCode::OK.into_response()
         }
         "wipe" => {
-            let mut entries = s.entries.write().await;
-            let removed = entries.len();
-            entries.clear();
-            drop(entries);
+            let removed = {
+                let drained: Vec<(String, Arc<ManagedTorrent>)> =
+                    s.entries.write().await.drain().collect();
+                let del = delete_files_enabled(&s);
+                let seeding: HashSet<String> =
+                    s.seeding.lock().unwrap_or_else(|e| e.into_inner()).clone();
+                for (hash, h) in &drained {
+                    let res = if seeding.contains(hash) || !del {
+                        s.core.remove(h).await
+                    } else {
+                        s.core.remove_files(h).await
+                    };
+                    if let Err(e) = res {
+                        tracing::warn!(error = %e, "wipe: torrent removal failed");
+                    }
+                }
+                drained.len()
+            };
+            s.seeding.lock().unwrap_or_else(|e| e.into_inner()).clear();
             s.pending.write().await.clear();
             s.titles.lock().unwrap_or_else(|e| e.into_inner()).clear();
             s.activity.lock().unwrap_or_else(|e| e.into_inner()).clear();
@@ -575,9 +646,13 @@ async fn torrents(State(s): State<Media>, CompatJson(r): CompatJson<Request>) ->
                 }
                 return StatusCode::NOT_FOUND.into_response();
             };
-            match s.core.remove(&h).await {
+            match drop_torrent(&s, hash, &h).await {
                 Ok(()) => {
                     s.entries.write().await.remove(hash);
+                    s.seeding
+                        .lock()
+                        .unwrap_or_else(|e| e.into_inner())
+                        .remove(hash);
                     StatusCode::OK.into_response()
                 }
                 Err(_) => error(StatusCode::CONFLICT, "remove failed"),
@@ -616,7 +691,7 @@ async fn torrents(State(s): State<Media>, CompatJson(r): CompatJson<Request>) ->
                     .into_response();
             }
             match add_link(&s, &link, r.seed).await {
-                Ok(h) => Json(register(&s, h, r.title.as_deref()).await).into_response(),
+                Ok(h) => Json(register(&s, h, r.title.as_deref(), r.seed).await).into_response(),
                 Err((code, msg)) => error(code, &msg),
             }
         }
@@ -658,7 +733,7 @@ async fn torrent_import(
         Err((code, msg)) => return error(code, &msg),
     };
     match tokio::time::timeout(Duration::from_secs(30), s.core.add_metainfo(bytes)).await {
-        Ok(Ok(h)) => Json(register(&s, h, None).await).into_response(),
+        Ok(Ok(h)) => Json(register(&s, h, None, false).await).into_response(),
         Ok(Err(e)) => {
             tracing::warn!(error = %e, "imported metainfo rejected");
             error(StatusCode::BAD_REQUEST, "torrent rejected")
@@ -1029,7 +1104,7 @@ async fn stream(
         match add_link(&s, &link, false).await {
             Ok(h) => {
                 let hash = h.info_hash().as_string();
-                register(&s, h, None).await;
+                register(&s, h, None, false).await;
                 hash
             }
             Err((code, msg)) => return error(code, &msg),
@@ -1365,6 +1440,8 @@ pub fn router_with_state_dir(
         activity: Default::default(),
         titles: Default::default(),
         ttl: None,
+        seeding: Default::default(),
+        delete_files: None,
         state_dir,
         viewed: viewed_store,
         viewed_path,
@@ -1522,6 +1599,8 @@ mod native_acceptance {
                 activity: Default::default(),
                 titles: Default::default(),
                 ttl: None,
+                seeding: Default::default(),
+                delete_files: None,
                 state_dir: None,
                 viewed: Default::default(),
                 viewed_path: None,
@@ -1659,6 +1738,14 @@ mod add_link_etag_acceptance {
     }
 
     pub(super) fn state_with_ttl(core: Arc<TorrentCore>, ttl: Option<Duration>) -> Media {
+        state_with_delete(core, ttl, None)
+    }
+
+    pub(super) fn state_with_delete(
+        core: Arc<TorrentCore>,
+        ttl: Option<Duration>,
+        delete_files: Option<bool>,
+    ) -> Media {
         Media {
             core,
             entries: Default::default(),
@@ -1666,6 +1753,8 @@ mod add_link_etag_acceptance {
             activity: Default::default(),
             titles: Default::default(),
             ttl,
+            seeding: Default::default(),
+            delete_files,
             state_dir: None,
             viewed: Default::default(),
             viewed_path: None,
@@ -1826,6 +1915,8 @@ mod add_link_etag_acceptance {
                 activity: Default::default(),
                 titles: Default::default(),
                 ttl: None,
+                seeding: Default::default(),
+                delete_files: None,
                 state_dir: None,
                 viewed: Default::default(),
                 viewed_path: None,
@@ -1888,7 +1979,7 @@ mod add_link_etag_acceptance {
         let h = core.add_metainfo(meta).await?;
         let hash = h.info_hash().as_string();
         let st = state(core);
-        register(&st, h, None).await;
+        register(&st, h, None, false).await;
         assert!(
             st.entries.read().await.contains_key(&hash),
             "entry registered"
@@ -2099,8 +2190,10 @@ mod multipart_tcp_acceptance {
             println!("STATS=PASS");
             let response=http.post(format!("{base}/torrents")).bearer_auth(TEST_TOKEN).json(&json!({"action":"rem","hash":hash})).send().await?;
             assert_eq!(response.status().as_u16(),200);
-            assert_eq!(std::fs::read(client.path().join("fixture.bin"))?,original);
-            println!("SAFE_REMOVE=PASS");
+            // Owner decision 2027-01-01: dropping a streaming torrent cleans
+            // the cache -- its downloaded files are deleted (was: kept).
+            anyhow::ensure!(!client.path().join("fixture.bin").exists(),"cache cleanup: file must be deleted on rem");
+            println!("REMOVE_CLEANUP=PASS");
             task.abort();
             server.stop().await;
             Ok::<(),anyhow::Error>(())
@@ -3072,6 +3165,8 @@ mod tracker_import_acceptance {
             activity: Default::default(),
             titles: Default::default(),
             ttl: None,
+            seeding: Default::default(),
+            delete_files: None,
             state_dir: Some(dir.path().to_path_buf()),
             viewed: Default::default(),
             viewed_path: None,
@@ -3087,6 +3182,8 @@ mod tracker_import_acceptance {
             activity: Default::default(),
             titles: Default::default(),
             ttl: None,
+            seeding: Default::default(),
+            delete_files: None,
             state_dir: None,
             viewed: Default::default(),
             viewed_path: None,
@@ -3250,6 +3347,8 @@ mod play_ttfb_bench {
                 activity: Default::default(),
                 titles: Default::default(),
                 ttl: None,
+                seeding: Default::default(),
+                delete_files: None,
                 state_dir: None,
                 viewed: Default::default(),
                 viewed_path: None,
@@ -3356,6 +3455,8 @@ mod seeding_acceptance {
                 activity: Default::default(),
                 titles: Default::default(),
                 ttl: None,
+                seeding: Default::default(),
+                delete_files: None,
                 state_dir: None,
                 viewed: Default::default(),
                 viewed_path: None,
@@ -3505,6 +3606,8 @@ mod multi_file_selection_acceptance {
                 activity: Default::default(),
                 titles: Default::default(),
                 ttl: None,
+                seeding: Default::default(),
+                delete_files: None,
                 state_dir: None,
                 viewed: Default::default(),
                 viewed_path: None,
@@ -3547,7 +3650,9 @@ mod torrserver_compat_acceptance {
     //! TorrServer-compatible torrent management actions: `add` with `title`,
     //! `set`, `drop`, `wipe` (owner roadmap slice). Legal synthetic data only.
 
-    use super::add_link_etag_acceptance::{fixture, fixture_named, one_shot_http_server, state};
+    use super::add_link_etag_acceptance::{
+        fixture, fixture_named, one_shot_http_server, state, state_with_delete,
+    };
     use super::*;
     use axum::body::Body;
     use axum::body::to_bytes;
@@ -3718,7 +3823,7 @@ mod torrserver_compat_acceptance {
             let hashes: Vec<&str> = arr.iter().filter_map(|e| e["hash"].as_str()).collect();
             assert!(hashes.contains(&h1.as_str()) && hashes.contains(&h2.as_str()));
 
-            // drop unregisters one entry (files untouched); unknown hash is 404.
+            // drop unregisters one entry; unknown hash is 404.
             let (status, _) = post_torrents(&app, json!({"action":"drop","hash":h1})).await?;
             assert_eq!(status, StatusCode::OK, "drop accepted");
             let (status, v) = post_torrents(&app, json!({"action":"list"})).await?;
@@ -3743,6 +3848,133 @@ mod torrserver_compat_acceptance {
             Ok::<(), anyhow::Error>(())
         })
         .await?
+    }
+
+    /// Recursively list file names under a directory (test assertions).
+    fn list_file_names(dir: &std::path::Path, out: &mut Vec<String>) {
+        let Ok(rd) = std::fs::read_dir(dir) else {
+            return;
+        };
+        for entry in rd.flatten() {
+            let p = entry.path();
+            if p.is_dir() {
+                list_file_names(&p, out);
+            } else if let Some(name) = p.file_name() {
+                out.push(name.to_string_lossy().into_owned());
+            }
+        }
+    }
+
+    /// Owner request 2027-01-01: the cache must not accumulate files.
+    /// Dropping a streaming torrent deletes its downloaded files; seeding
+    /// torrents (owner-provided files) keep them; the explicit override
+    /// mirrors the FETCHD_DELETE_FILES kill-switch.
+    #[tokio::test]
+    async fn drop_deletes_files_unless_seeding() -> anyhow::Result<()> {
+        let data1: Vec<u8> = (0..512u32)
+            .flat_map(|i| Sha256::digest(i.to_le_bytes()))
+            .take(2048)
+            .collect();
+        let data2: Vec<u8> = (0..768u32)
+            .flat_map(|i| Sha256::digest(i.wrapping_mul(5).to_le_bytes()))
+            .take(2048)
+            .collect();
+        let meta1 = fixture(&data1, 1024).await?;
+        let meta2 = fixture_named(&data2, 1024, "second.bin").await?;
+        let client = tempfile::tempdir()?;
+        let core_root = client.path().join("core");
+        let core = Arc::new(TorrentCore::new(core_root.clone()).await?);
+        let st = state_with_delete(core.clone(), None, Some(true));
+        let app = Router::new()
+            .route("/torrents", post(torrents))
+            .with_state(st);
+
+        let (addr1, srv1) = one_shot_http_server(meta1).await?;
+        let (_, v) = post_torrents(
+            &app,
+            json!({"action":"add","link":format!("http://{addr1}/a.torrent")}),
+        )
+        .await?;
+        let h1 = v["hash"].as_str().expect("hash1").to_string();
+        srv1.abort();
+        let (addr2, srv2) = one_shot_http_server(meta2).await?;
+        let (_, v) = post_torrents(
+            &app,
+            json!({"action":"add","link":format!("http://{addr2}/b.torrent"),"seed":true}),
+        )
+        .await?;
+        let h2 = v["hash"].as_str().expect("hash2").to_string();
+        srv2.abort();
+
+        let mut before = Vec::new();
+        list_file_names(&core_root, &mut before);
+        assert!(
+            before.contains(&"fixture.bin".to_string())
+                && before.contains(&"second.bin".to_string()),
+            "both files created on add: {before:?}"
+        );
+
+        // drop the streaming torrent: its file must disappear.
+        let (status, _) = post_torrents(&app, json!({"action":"drop","hash":h1})).await?;
+        assert_eq!(status, StatusCode::OK, "drop accepted");
+        let mut mid = Vec::new();
+        list_file_names(&core_root, &mut mid);
+        assert!(
+            !mid.contains(&"fixture.bin".to_string()),
+            "streaming file deleted on drop: {mid:?}"
+        );
+        assert!(
+            mid.contains(&"second.bin".to_string()),
+            "seeding file untouched by the other drop: {mid:?}"
+        );
+
+        // drop the seeding torrent: registry entry goes, file stays.
+        let (status, _) = post_torrents(&app, json!({"action":"drop","hash":h2})).await?;
+        assert_eq!(status, StatusCode::OK, "seeding drop accepted");
+        let mut after = Vec::new();
+        list_file_names(&core_root, &mut after);
+        assert!(
+            after.contains(&"second.bin".to_string()),
+            "seeding file kept after drop: {after:?}"
+        );
+        Ok(())
+    }
+
+    /// Kill-switch: with file deletion disabled (old behavior), dropping a
+    /// streaming torrent keeps its files on disk.
+    #[tokio::test]
+    async fn drop_keeps_files_when_delete_disabled() -> anyhow::Result<()> {
+        let data: Vec<u8> = (0..640u32)
+            .flat_map(|i| Sha256::digest(i.wrapping_mul(7).to_le_bytes()))
+            .take(2048)
+            .collect();
+        let meta = fixture_named(&data, 1024, "keepme.bin").await?;
+        let client = tempfile::tempdir()?;
+        let core_root = client.path().join("core");
+        let core = Arc::new(TorrentCore::new(core_root.clone()).await?);
+        let st = state_with_delete(core.clone(), None, Some(false));
+        let app = Router::new()
+            .route("/torrents", post(torrents))
+            .with_state(st);
+
+        let (addr, srv) = one_shot_http_server(meta).await?;
+        let (_, v) = post_torrents(
+            &app,
+            json!({"action":"add","link":format!("http://{addr}/k.torrent")}),
+        )
+        .await?;
+        let h = v["hash"].as_str().expect("hash").to_string();
+        srv.abort();
+
+        let (status, _) = post_torrents(&app, json!({"action":"drop","hash":h})).await?;
+        assert_eq!(status, StatusCode::OK, "drop accepted");
+        let mut after = Vec::new();
+        list_file_names(&core_root, &mut after);
+        assert!(
+            after.contains(&"keepme.bin".to_string()),
+            "file kept with deletion disabled: {after:?}"
+        );
+        Ok(())
     }
 }
 
@@ -4183,6 +4415,8 @@ mod m3u_playlist_acceptance {
             activity: Default::default(),
             titles: Default::default(),
             ttl: None,
+            seeding: Default::default(),
+            delete_files: None,
             state_dir: None,
             viewed: Arc::new(tokio::sync::Mutex::new(viewed)),
             viewed_path: None,
@@ -4366,6 +4600,8 @@ mod seek_aware_priority_acceptance {
                 activity: Default::default(),
                 titles: Default::default(),
                 ttl: None,
+                seeding: Default::default(),
+                delete_files: None,
                 state_dir: None,
                 viewed: Default::default(),
                 viewed_path: None,
@@ -4442,6 +4678,8 @@ mod seek_aware_priority_acceptance {
                 activity: Default::default(),
                 titles: Default::default(),
                 ttl: None,
+                seeding: Default::default(),
+                delete_files: None,
                 state_dir: None,
                 viewed: Default::default(),
                 viewed_path: None,

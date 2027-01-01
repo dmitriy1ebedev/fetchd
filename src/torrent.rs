@@ -202,6 +202,13 @@ impl TorrentCore {
     pub async fn remove(&self, handle: &Arc<ManagedTorrent>) -> Result<()> {
         self.session.delete(handle.id().into(), false).await
     }
+
+    /// Remove the torrent AND its downloaded files (cache cleanup).
+    /// Callers must check the seeding flag and the FETCHD_DELETE_FILES
+    /// kill-switch before using this.
+    pub async fn remove_files(&self, handle: &Arc<ManagedTorrent>) -> Result<()> {
+        self.session.delete(handle.id().into(), true).await
+    }
     pub async fn pause(&self, handle: &Arc<ManagedTorrent>) -> Result<()> {
         self.session.pause(handle).await
     }
