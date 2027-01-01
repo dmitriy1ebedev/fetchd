@@ -1,4 +1,4 @@
-use anyhow::{Result, ensure};
+use anyhow::{Context, Result, ensure};
 use clap::Parser;
 use fetchd_core::{
     daemon::{DaemonConfig, DaemonGuard},
@@ -123,8 +123,13 @@ async fn main() -> Result<()> {
             ));
         }
 
-        let socket =
-            tokio::net::TcpListener::bind((std::net::Ipv4Addr::LOCALHOST, cli.port)).await?;
+        let bind: std::net::IpAddr = match std::env::var("FETCHD_BIND_ADDR") {
+            Ok(v) => v
+                .parse()
+                .with_context(|| format!("invalid FETCHD_BIND_ADDR: {v}"))?,
+            Err(_) => std::net::Ipv4Addr::LOCALHOST.into(),
+        };
+        let socket = tokio::net::TcpListener::bind((bind, cli.port)).await?;
         println!("API READY: {}", socket.local_addr()?);
         let mut api_rx = rx.clone();
         let server = async move {
