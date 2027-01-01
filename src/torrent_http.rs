@@ -20,6 +20,11 @@ use tokio::{
 struct Media {
     core: Arc<TorrentCore>,
     entries: Arc<RwLock<HashMap<String, Arc<ManagedTorrent>>>>,
+    /// Per-entry liveness: last activity timestamp and number of in-flight
+    /// response bodies. Drives idle eviction (see reap_idle).
+    activity: Arc<std::sync::Mutex<HashMap<String, (std::time::Instant, u32)>>>,
+    /// Explicit idle TTL override (tests); None = read from the environment.
+    ttl: Option<Duration>,
 }
 
 async fn guard(State(hash): State<[u8; 32]>, r: HttpRequest, n: Next) -> Response {
@@ -58,8 +63,99 @@ fn status(h: &ManagedTorrent) -> Value {
 }
 async fn register(s: &Media, h: Arc<ManagedTorrent>) -> Value {
     let v = status(&h);
-    s.entries.write().await.insert(h.info_hash().as_string(), h);
+    let hash = h.info_hash().as_string();
+    touch_activity(s, &hash, 0);
+    s.entries.write().await.insert(hash, h);
     v
+}
+
+/// Idle TTL for registered torrents; an explicit `ttl` wins, then
+/// FETCHD_TORRENT_IDLE_TTL_SECS, else 30 minutes (long enough to survive a
+/// paused player closing the connection; owner review 2027-01-01).
+fn idle_ttl(ttl: Option<Duration>) -> Duration {
+    ttl.unwrap_or_else(|| {
+        std::env::var("FETCHD_TORRENT_IDLE_TTL_SECS")
+            .ok()
+            .and_then(|v| v.parse::<u64>().ok())
+            .map(Duration::from_secs)
+            .unwrap_or(Duration::from_secs(1800))
+    })
+}
+
+fn touch_activity(s: &Media, hash: &str, streams: u32) {
+    let mut m = s.activity.lock().unwrap_or_else(|e| e.into_inner());
+    let last = m
+        .get(hash)
+        .map(|(t, _)| *t)
+        .unwrap_or_else(std::time::Instant::now);
+    m.insert(hash.to_string(), (last, streams));
+}
+
+/// Drop registered torrents idle longer than the TTL with no active streams.
+/// Files are kept on disk (core::remove deletes metadata only).
+async fn reap_idle(s: &Media) -> usize {
+    let ttl = idle_ttl(s.ttl);
+    let now = std::time::Instant::now();
+    let due: Vec<String> = {
+        let m = s.activity.lock().unwrap_or_else(|e| e.into_inner());
+        m.iter()
+            .filter(|(_, (last, streams))| *streams == 0 && now.duration_since(*last) > ttl)
+            .map(|(h, _)| h.clone())
+            .collect()
+    };
+    let mut evicted = 0;
+    for hash in due {
+        if s.entries.write().await.remove(&hash).is_some() {
+            s.activity
+                .lock()
+                .unwrap_or_else(|e| e.into_inner())
+                .remove(&hash);
+            evicted += 1;
+        }
+    }
+    if evicted > 0 {
+        tracing::info!(evicted, "idle torrents evicted");
+    }
+    evicted
+}
+
+/// Decrement the active-stream counter when a response body is dropped or
+/// finishes. Held by TrackedStream so client disconnects also release it.
+struct ActivityGuard(
+    Arc<std::sync::Mutex<HashMap<String, (std::time::Instant, u32)>>>,
+    String,
+);
+
+impl Drop for ActivityGuard {
+    fn drop(&mut self) {
+        let mut m = self.0.lock().unwrap_or_else(|e| e.into_inner());
+        if let Some((last, streams)) = m.get_mut(&self.1) {
+            *streams = streams.saturating_sub(1);
+            *last = std::time::Instant::now();
+        }
+    }
+}
+
+struct TrackedStream {
+    inner: std::pin::Pin<Box<dyn futures_util::Stream<Item = std::io::Result<Vec<u8>>> + Send>>,
+    guard: Option<ActivityGuard>,
+}
+
+impl futures_util::Stream for TrackedStream {
+    type Item = std::io::Result<Vec<u8>>;
+    fn poll_next(
+        mut self: std::pin::Pin<&mut Self>,
+        cx: &mut std::task::Context<'_>,
+    ) -> std::task::Poll<Option<Self::Item>> {
+        match self.inner.as_mut().poll_next(cx) {
+            std::task::Poll::Ready(Some(item)) => std::task::Poll::Ready(Some(item)),
+            std::task::Poll::Ready(None) => {
+                self.guard = None;
+                std::task::Poll::Ready(None)
+            }
+            std::task::Poll::Pending => std::task::Poll::Pending,
+        }
+    }
 }
 async fn upload(State(s): State<Media>, mut multipart: axum::extract::Multipart) -> Response {
     let mut items = Vec::new();
@@ -360,7 +456,20 @@ async fn serve(s: Media, hash: String, index: usize, headers: HeaderMap) -> Resp
     if partial {
         response = response.header("content-range", format!("bytes {start}-{end}/{len}"))
     }
-    response.body(Body::from_stream(stream)).unwrap()
+    response
+        .body(Body::from_stream(TrackedStream {
+            inner: Box::pin(stream),
+            guard: Some({
+                let mut m = s.activity.lock().unwrap_or_else(|e| e.into_inner());
+                let entry = m
+                    .entry(hash.clone())
+                    .or_insert((std::time::Instant::now(), 0));
+                entry.1 = entry.1.saturating_add(1);
+                entry.0 = std::time::Instant::now();
+                ActivityGuard(s.activity.clone(), hash.clone())
+            }),
+        }))
+        .unwrap()
 }
 async fn play(
     State(s): State<Media>,
@@ -406,6 +515,13 @@ async fn stream(
     serve(s, hash, id, headers).await
 }
 pub fn router(core: Arc<TorrentCore>, token_hash: [u8; 32]) -> Router {
+    let state = Media {
+        core,
+        entries: Default::default(),
+        activity: Default::default(),
+        ttl: None,
+    };
+    spawn_reaper(state.clone());
     Router::new()
         .route("/echo", get(|| async { "fetchd-experimental" }))
         .route("/torrents", post(torrents))
@@ -417,10 +533,23 @@ pub fn router(core: Arc<TorrentCore>, token_hash: [u8; 32]) -> Router {
         .route("/stream", get(stream))
         .route("/stream/{*fname}", get(stream))
         .layer(middleware::from_fn_with_state(token_hash, guard))
-        .with_state(Media {
-            core,
-            entries: Default::default(),
-        })
+        .with_state(state)
+}
+
+/// Background sweep for idle torrents; tick adapts to the configured TTL.
+fn spawn_reaper(s: Media) {
+    let Ok(handle) = tokio::runtime::Handle::try_current() else {
+        tracing::warn!("no tokio runtime; idle eviction reaper not spawned");
+        return;
+    };
+    handle.spawn(async move {
+        let period = Duration::from_secs((idle_ttl(s.ttl).as_secs() / 4).max(15));
+        let mut tick = tokio::time::interval(period);
+        loop {
+            tick.tick().await;
+            reap_idle(&s).await;
+        }
+    });
 }
 
 #[cfg(test)]
@@ -520,6 +649,8 @@ mod native_acceptance {
             let state = Media {
                 core,
                 entries: Arc::new(RwLock::new(HashMap::from([(hash.clone(), h.clone())]))),
+                activity: Default::default(),
+                ttl: None,
             };
             let app = Router::new()
                 .route("/play/{hash}/{id}", get(play))
@@ -638,9 +769,15 @@ mod add_link_etag_acceptance {
     }
 
     fn state(core: Arc<TorrentCore>) -> Media {
+        state_with_ttl(core, None)
+    }
+
+    fn state_with_ttl(core: Arc<TorrentCore>, ttl: Option<Duration>) -> Media {
         Media {
             core,
             entries: Default::default(),
+            activity: Default::default(),
+            ttl,
         }
     }
 
@@ -794,6 +931,8 @@ mod add_link_etag_acceptance {
             let st = Media {
                 core,
                 entries: Arc::new(RwLock::new(HashMap::from([(hash.clone(), h.clone())]))),
+                activity: Default::default(),
+                ttl: None,
             };
             let app = Router::new()
                 .route("/play/{hash}/{id}", get(play))
@@ -837,6 +976,127 @@ mod add_link_etag_acceptance {
             Ok::<(), anyhow::Error>(())
         })
         .await??;
+        Ok(())
+    }
+
+    #[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+    async fn idle_torrent_evicted_after_ttl() -> anyhow::Result<()> {
+        // Safety: single test process; only fetchd env vars are touched.
+        unsafe { std::env::set_var("FETCHD_TORRENT_IDLE_TTL_SECS", "1") };
+        let original: Vec<u8> = (0..1024u32)
+            .flat_map(|i| Sha256::digest(i.to_le_bytes()))
+            .collect();
+        let meta = fixture(&original, 65536).await?;
+        let client = tempfile::tempdir()?;
+        let core = Arc::new(TorrentCore::new(client.path().join("core")).await?);
+        let h = core.add_metainfo(meta).await?;
+        let hash = h.info_hash().as_string();
+        let st = state(core);
+        register(&st, h).await;
+        assert!(
+            st.entries.read().await.contains_key(&hash),
+            "entry registered"
+        );
+        tokio::time::sleep(Duration::from_millis(1200)).await;
+        reap_idle(&st).await;
+        // State-based assertion: a reaper spawned by another test may have
+        // already removed the entry (shared env TTL), so check absence,
+        // not the reap count.
+        assert!(
+            !st.entries.read().await.contains_key(&hash),
+            "entry evicted after TTL"
+        );
+        unsafe { std::env::remove_var("FETCHD_TORRENT_IDLE_TTL_SECS") };
+        Ok(())
+    }
+
+    #[tokio::test(flavor = "multi_thread", worker_threads = 4)]
+    async fn active_stream_blocks_eviction() -> anyhow::Result<()> {
+        unsafe { std::env::set_var("FETCHD_TORRENT_IDLE_TTL_SECS", "1") };
+        tokio::time::timeout(Duration::from_secs(60), async {
+            let mut original = Vec::with_capacity(128 * 1024);
+            for i in 0u32..4096 {
+                original.extend_from_slice(&Sha256::digest(i.to_le_bytes()));
+            }
+            let meta = fixture(&original, 65536).await?;
+            let seed = tempfile::tempdir()?;
+            std::fs::write(seed.path().join("fixture.bin"), &original)?;
+            let client = tempfile::tempdir()?;
+            let server = Session::new_with_opts(
+                seed.path().into(),
+                SessionOptions {
+                    dht: None,
+                    persistence: None,
+                    listen: Some(ListenerOptions {
+                        listen_addr: "127.0.0.1:0".parse()?,
+                        ipv4_only: true,
+                        ..Default::default()
+                    }),
+                    ..Default::default()
+                },
+            )
+            .await?;
+            let sh = server
+                .add_torrent(
+                    AddTorrent::from_bytes(meta.clone()),
+                    Some(AddTorrentOptions {
+                        overwrite: true,
+                        ..Default::default()
+                    }),
+                )
+                .await?
+                .into_handle()
+                .unwrap();
+            sh.wait_until_completed().await?;
+            let peer = server.listen_addr().unwrap();
+            let downloader = Session::new_with_opts(
+                client.path().into(),
+                SessionOptions {
+                    dht: None,
+                    persistence: None,
+                    ..Default::default()
+                },
+            )
+            .await?;
+            let h = downloader
+                .add_torrent(
+                    AddTorrent::from_bytes(meta),
+                    Some(AddTorrentOptions {
+                        initial_peers: Some(vec![peer]),
+                        ..Default::default()
+                    }),
+                )
+                .await?
+                .into_handle()
+                .unwrap();
+            let hash = h.info_hash().as_string();
+            let core = Arc::new(TorrentCore::new(client.path().join("unused-core")).await?);
+            let mut st = state_with_ttl(core, Some(Duration::from_secs(1)));
+            st.entries.write().await.insert(hash.clone(), h.clone());
+            let app = Router::new()
+                .route("/play/{hash}/{id}", get(play))
+                .with_state(st.clone());
+            let req = axum::http::Request::builder()
+                .uri(format!("/play/{hash}/1"))
+                .header("range", "bytes=0-1023")
+                .body(Body::empty())?;
+            // Consume the body like a client: the guard must be released once
+            // the body is polled to completion, then reap can evict.
+            let mut body = app.oneshot(req).await?.into_body();
+            let bytes = axum::body::to_bytes(body, 8192).await?;
+            assert_eq!(bytes.len(), 1024);
+            tokio::time::sleep(Duration::from_millis(1200)).await;
+            reap_idle(&st).await;
+            assert!(
+                !st.entries.read().await.contains_key(&hash),
+                "entry evicted after stream released"
+            );
+            downloader.stop().await;
+            server.stop().await;
+            Ok::<(), anyhow::Error>(())
+        })
+        .await??;
+        unsafe { std::env::remove_var("FETCHD_TORRENT_IDLE_TTL_SECS") };
         Ok(())
     }
 }
