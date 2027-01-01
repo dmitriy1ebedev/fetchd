@@ -148,19 +148,25 @@ impl TorrentCore {
         self.dht_enabled
     }
 
+    /// Add a magnet. Existing files in the storage root are resumed/seeded
+    /// (librqbit `overwrite` semantics: checksum validation, mismatching
+    /// pieces re-downloaded) instead of failing the add — a torrent dropped
+    /// earlier keeps its files, and re-adding it must work (owner bug
+    /// 2027-01-01: "ничего не грузит" on every retry of a previous torrent).
     pub async fn add_magnet(&self, magnet: &str) -> Result<Arc<ManagedTorrent>> {
         anyhow::ensure!(magnet.starts_with("magnet:?"), "expected magnet URI");
-        self.add(AddTorrent::Url(magnet.into()), false).await
+        self.add(AddTorrent::Url(magnet.into()), true).await
     }
 
+    /// Add metainfo bytes. Same resume/seed semantics as [`add_magnet`].
     pub async fn add_metainfo(&self, data: Vec<u8>) -> Result<Arc<ManagedTorrent>> {
         anyhow::ensure!(data.len() <= 8 * 1024 * 1024, "metainfo too large");
-        self.add(AddTorrent::from_bytes(data), false).await
+        self.add(AddTorrent::from_bytes(data), true).await
     }
 
     /// Seed mode: hash-check files already present in the storage root and
-    /// seed them (librqbit `overwrite` semantics). Use only for owner-provided
-    /// torrent roots; mismatching files are re-downloaded.
+    /// seed them. Kept for API compatibility; identical to the default add
+    /// path since the resume-on-existing-file fix.
     pub async fn add_metainfo_seeding(&self, data: Vec<u8>) -> Result<Arc<ManagedTorrent>> {
         anyhow::ensure!(data.len() <= 8 * 1024 * 1024, "metainfo too large");
         self.add(AddTorrent::from_bytes(data), true).await
@@ -208,6 +214,46 @@ impl TorrentCore {
 #[cfg(test)]
 mod tests {
     use super::*;
+    use std::time::Duration;
+
+    /// Owner bug 2027-01-01: re-adding a torrent whose file already exists in
+    /// the storage root (left behind by a previous drop) must resume/seed it,
+    /// not fail with `allow_overwrite = false`. A complete file must reach the
+    /// completed state offline, without peers.
+    #[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+    async fn readd_existing_file_resumes() -> anyhow::Result<()> {
+        let dir = tempfile::tempdir()?;
+        let content: Vec<u8> = (0..65536u32).map(|i| (i % 251) as u8).collect();
+        use std::io::Write;
+        let mut proc = std::process::Command::new("/usr/bin/openssl")
+            .args(["dgst", "-sha1", "-binary"])
+            .stdin(std::process::Stdio::piped())
+            .stdout(std::process::Stdio::piped())
+            .spawn()?;
+        proc.stdin.take().unwrap().write_all(&content)?;
+        let out = proc.wait_with_output()?;
+        anyhow::ensure!(
+            out.status.success() && out.stdout.len() == 20,
+            "piece digest"
+        );
+        let mut meta = format!(
+            "d4:infod6:lengthi{}e4:name11:fixture.bin12:piece lengthi65536e6:pieces20:",
+            content.len()
+        )
+        .into_bytes();
+        meta.extend_from_slice(&out.stdout);
+        meta.extend(b"ee");
+
+        // File already present on disk, exactly as a previous download left it.
+        std::fs::write(dir.path().join("fixture.bin"), &content)?;
+
+        let core = TorrentCore::new(dir.path().into()).await?;
+        let h = core.add_metainfo(meta).await?;
+        tokio::time::timeout(Duration::from_secs(30), h.wait_until_completed())
+            .await
+            .map_err(|_| anyhow::anyhow!("resume of existing file timed out"))??;
+        Ok(())
+    }
 
     /// Env overrides for the retracker list: disable switch and additions.
     #[test]
