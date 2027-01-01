@@ -2,7 +2,10 @@ use anyhow::{Context, Result};
 use librqbit::{
     AddTorrent, AddTorrentOptions, DhtSessionConfig, ManagedTorrent, Session, SessionOptions,
 };
-use std::{path::PathBuf, sync::Arc};
+use std::{
+    path::{Path, PathBuf},
+    sync::Arc,
+};
 
 /// Public trackers announced for EVERY torrent, mirroring TorrServer's
 /// default retracker behaviour (settings/btsets.go: RetrackersMode=1 appends
@@ -98,6 +101,9 @@ pub(crate) fn trackers_from_env() -> Option<Vec<String>> {
 pub struct TorrentCore {
     session: Arc<Session>,
     dht_enabled: bool,
+    /// Dedicated storage root passed to the session; used by the retention
+    /// orphan scanner (data without any registry/retention record).
+    root: PathBuf,
     #[cfg(test)]
     initial_test_peers: Vec<std::net::SocketAddr>,
 }
@@ -122,7 +128,7 @@ impl TorrentCore {
         tokio::fs::create_dir_all(&root).await?;
         let dht_enabled = dht;
         let session = Session::new_with_opts(
-            root,
+            root.clone(),
             SessionOptions {
                 dht: dht.then_some(DhtSessionConfig {
                     bootstrap_addrs: None,
@@ -139,9 +145,15 @@ impl TorrentCore {
         Ok(Self {
             session,
             dht_enabled,
+            root,
             #[cfg(test)]
             initial_test_peers: Vec::new(),
         })
+    }
+
+    /// Dedicated storage root (torrent data only).
+    pub fn root(&self) -> &Path {
+        &self.root
     }
 
     pub fn dht_enabled(&self) -> bool {

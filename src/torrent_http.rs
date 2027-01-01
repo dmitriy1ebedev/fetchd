@@ -390,6 +390,10 @@ async fn register(s: &Media, h: Arc<ManagedTorrent>, title: Option<&str>, seed: 
         .cloned();
     let v = status(&h, override_title.as_deref());
     touch_activity(s, &hash, 0);
+    // Re-adding cancels any retention record: the data is registered again.
+    if let Some(p) = retention_file(s) {
+        crate::retention::record_gone(&p, &hash);
+    }
     s.entries.write().await.insert(hash, h);
     v
 }
@@ -402,6 +406,56 @@ fn delete_files_enabled(s: &Media) -> bool {
         .unwrap_or(std::env::var("FETCHD_DELETE_FILES").ok().as_deref() != Some("0"))
 }
 
+/// Retention (self-cleaning prebuffer, owner 2027-01-01): dropped torrent
+/// data stays on disk for instant re-watch, then the background reaper frees
+/// it by disk budget / max age (LRU). On by default when a state dir exists;
+/// FETCHD_RETENTION=0 restores the legacy delete-immediately behavior.
+fn retention_enabled(s: &Media) -> bool {
+    s.state_dir.is_some() && std::env::var("FETCHD_RETENTION").ok().as_deref() != Some("0")
+}
+
+fn retention_file(s: &Media) -> Option<std::path::PathBuf> {
+    s.state_dir
+        .as_ref()
+        .map(|d| crate::retention::retention_path(d))
+}
+
+/// Record a dropped torrent's on-disk files in the retention store so the
+/// reaper can clean them later and `orphans` never mistakes them for junk.
+fn record_retained(s: &Media, hash: &str, h: &Arc<ManagedTorrent>) {
+    let Some(path) = retention_file(s) else {
+        return;
+    };
+    let root = s.core.root().to_path_buf();
+    let captured = h.with_metadata(|m| {
+        let files: Vec<String> = m
+            .file_infos
+            .iter()
+            .map(|f| {
+                root.join(&f.relative_filename)
+                    .to_string_lossy()
+                    .into_owned()
+            })
+            .collect();
+        let bytes: u64 = m.file_infos.iter().map(|f| f.len).sum();
+        (files, bytes)
+    });
+    let Ok((files, bytes)) = captured else { return };
+    if files.is_empty() {
+        return;
+    }
+    crate::retention::record_drop(
+        &path,
+        crate::retention::RetentionRecord {
+            hash: hash.to_string(),
+            name: h.name().as_deref().unwrap_or(hash).to_string(),
+            bytes,
+            files,
+            dropped_at: crate::retention::now_stamp(),
+        },
+    );
+}
+
 /// Drop a torrent from the session and, unless it seeds or deletion is
 /// disabled, its downloaded files as well.
 async fn drop_torrent(s: &Media, hash: &str, h: &Arc<ManagedTorrent>) -> anyhow::Result<()> {
@@ -410,7 +464,12 @@ async fn drop_torrent(s: &Media, hash: &str, h: &Arc<ManagedTorrent>) -> anyhow:
         .lock()
         .unwrap_or_else(|e| e.into_inner())
         .contains(hash);
-    if seeding || !delete_files_enabled(s) {
+    if seeding {
+        s.core.remove(h).await
+    } else if retention_enabled(s) {
+        record_retained(s, hash, h);
+        s.core.remove(h).await
+    } else if !delete_files_enabled(s) {
         s.core.remove(h).await
     } else {
         s.core.remove_files(h).await
@@ -462,11 +521,17 @@ async fn reap_idle(s: &Media) -> usize {
             .remove(&hash);
         if let Some(h) = &entry
             && !was_seeding
-            && delete_files_enabled(s)
         {
-            match s.core.remove_files(h).await {
-                Ok(()) => {}
-                Err(e) => tracing::warn!(error = %e, "idle torrent file cleanup failed"),
+            if retention_enabled(s) {
+                record_retained(s, &hash, h);
+                if let Err(e) = s.core.remove(h).await {
+                    tracing::warn!(error = %e, "idle torrent removal failed");
+                }
+            } else if delete_files_enabled(s) {
+                match s.core.remove_files(h).await {
+                    Ok(()) => {}
+                    Err(e) => tracing::warn!(error = %e, "idle torrent file cleanup failed"),
+                }
             }
         }
         if entry.is_some() || pending_gone {
@@ -627,15 +692,112 @@ async fn torrents(State(s): State<Media>, CompatJson(r): CompatJson<Request>) ->
                 .insert(hash.to_string(), title.to_string());
             StatusCode::OK.into_response()
         }
+        "retention" => {
+            let data = retention_file(&s)
+                .map(|p| crate::retention::load(&p))
+                .unwrap_or_default();
+            let total: u64 = data.records.iter().map(|r| r.bytes).sum();
+            Json(json!({"records": data.records, "total_bytes": total})).into_response()
+        }
+        "orphans" | "clean_orphans" => {
+            // Data on disk with no registry entry and no retention record.
+            // The storage root is dedicated to torrent data (TorrentCore
+            // contract), so anything untracked here is junk from an old
+            // wipe/drop. Registered and retention-tracked files are never
+            // touched; seed data stays registered and therefore owned.
+            let mut owned: HashSet<String> = HashSet::new();
+            let root = s.core.root().to_path_buf();
+            for h in s.entries.read().await.values() {
+                if let Ok(files) = h.with_metadata(|m| {
+                    m.file_infos
+                        .iter()
+                        .map(|f| {
+                            root.join(&f.relative_filename)
+                                .to_string_lossy()
+                                .into_owned()
+                        })
+                        .collect::<Vec<_>>()
+                }) {
+                    owned.extend(files);
+                }
+            }
+            if let Some(p) = retention_file(&s) {
+                for r in crate::retention::load(&p).records {
+                    owned.extend(r.files);
+                }
+            }
+            let mut orphans: Vec<Value> = Vec::new();
+            let mut dirs = vec![root.clone()];
+            while let Some(dir) = dirs.pop() {
+                let Ok(rd) = std::fs::read_dir(&dir) else {
+                    continue;
+                };
+                for e in rd.flatten() {
+                    let Ok(ft) = e.file_type() else { continue };
+                    let path = e.path();
+                    if ft.is_dir() {
+                        dirs.push(path);
+                    } else if ft.is_file() {
+                        let p = path.to_string_lossy().into_owned();
+                        if !owned.contains(&p) {
+                            let len = std::fs::metadata(&path).map(|m| m.len()).unwrap_or(0);
+                            orphans.push(json!({"path": p, "bytes": len}));
+                        }
+                    }
+                }
+            }
+            if r.action == "clean_orphans" {
+                let mut removed = 0usize;
+                let mut freed = 0u64;
+                for o in &orphans {
+                    let Some(p) = o["path"].as_str() else {
+                        continue;
+                    };
+                    match std::fs::remove_file(p) {
+                        Ok(()) => {
+                            removed += 1;
+                            freed += o["bytes"].as_u64().unwrap_or(0);
+                        }
+                        Err(e) => tracing::warn!(error = %e, path = %p, "orphan delete failed"),
+                    }
+                }
+                // Best-effort: drop directories left empty by the cleanup.
+                let mut dirs = vec![root.clone()];
+                while let Some(dir) = dirs.pop() {
+                    if dir == root {
+                        continue;
+                    }
+                    let empty = std::fs::read_dir(&dir)
+                        .map(|mut it| it.next().is_none())
+                        .unwrap_or(false);
+                    if empty {
+                        let _ = std::fs::remove_dir(&dir);
+                        if let Some(parent) = dir.parent() {
+                            dirs.push(parent.to_path_buf());
+                        }
+                    }
+                }
+                tracing::info!(removed, freed, "orphans cleaned");
+                Json(json!({"removed": removed, "freed_bytes": freed})).into_response()
+            } else {
+                Json(json!({"orphans": orphans})).into_response()
+            }
+        }
         "wipe" => {
             let removed = {
                 let drained: Vec<(String, Arc<ManagedTorrent>)> =
                     s.entries.write().await.drain().collect();
                 let del = delete_files_enabled(&s);
+                let retention = retention_enabled(&s);
                 let seeding: HashSet<String> =
                     s.seeding.lock().unwrap_or_else(|e| e.into_inner()).clone();
                 for (hash, h) in &drained {
-                    let res = if seeding.contains(hash) || !del {
+                    let res = if seeding.contains(hash) {
+                        s.core.remove(h).await
+                    } else if retention {
+                        record_retained(&s, hash, h);
+                        s.core.remove(h).await
+                    } else if !del {
                         s.core.remove(h).await
                     } else {
                         s.core.remove_files(h).await
@@ -1521,6 +1683,26 @@ fn spawn_reaper(s: Media) {
         loop {
             tick.tick().await;
             reap_idle(&s).await;
+            if let Some(p) = retention_file(&s) {
+                let budget_gb: u64 = std::env::var("FETCHD_RETENTION_BUDGET_GB")
+                    .ok()
+                    .and_then(|v| v.parse().ok())
+                    .unwrap_or(100);
+                let age_days: u64 = std::env::var("FETCHD_RETENTION_MAX_AGE_DAYS")
+                    .ok()
+                    .and_then(|v| v.parse().ok())
+                    .unwrap_or(14);
+                let budget = budget_gb.saturating_mul(1_000_000_000);
+                let max_age = Duration::from_secs(age_days.saturating_mul(86_400));
+                let (removed, freed) = crate::retention::reap(&p, budget, max_age);
+                if removed > 0 {
+                    tracing::info!(
+                        removed,
+                        freed_mb = freed / 1_000_000,
+                        "retention: auto-cleaned"
+                    );
+                }
+            }
         }
     });
 }
@@ -4017,6 +4199,147 @@ mod torrserver_compat_acceptance {
         assert!(
             after.contains(&"keepme.bin".to_string()),
             "file kept with deletion disabled: {after:?}"
+        );
+        Ok(())
+    }
+
+    /// Retention (self-cleaning prebuffer): with a state dir present, a drop
+    /// keeps the data and writes a retention record; the `retention` action
+    /// lists it. Re-adding the torrent clears the record (data is registered
+    /// again, the reaper must not touch it).
+    #[tokio::test]
+    async fn retention_drop_records_lists_and_readd_clears() -> anyhow::Result<()> {
+        let data: Vec<u8> = (0..640u32)
+            .flat_map(|i| Sha256::digest(i.wrapping_mul(11).to_le_bytes()))
+            .take(2048)
+            .collect();
+        let meta = fixture_named(&data, 1024, "retmemk.mp4").await?;
+        let client = tempfile::tempdir()?;
+        let state_dir = client.path().join("state");
+        std::fs::create_dir_all(&state_dir)?;
+        let core_root = client.path().join("core");
+        let core = Arc::new(TorrentCore::new(core_root.clone()).await?);
+        let st = Media {
+            state_dir: Some(state_dir.clone()),
+            ..state_with_delete(core.clone(), None, None)
+        };
+        let app = Router::new()
+            .route("/torrents", post(torrents))
+            .with_state(st.clone());
+        let rpath = crate::retention::retention_path(&state_dir);
+
+        let (addr, srv) = one_shot_http_server(meta.clone()).await?;
+        let (_, v) = post_torrents(
+            &app,
+            json!({"action":"add","link":format!("http://{addr}/r.torrent")}),
+        )
+        .await?;
+        let h = v["hash"].as_str().expect("hash").to_string();
+        srv.abort();
+
+        let (status, _) = post_torrents(&app, json!({"action":"drop","hash":h})).await?;
+        assert_eq!(status, StatusCode::OK, "drop accepted");
+        let rec = crate::retention::load(&rpath)
+            .records
+            .into_iter()
+            .find(|r| r.hash == h)
+            .expect("retention record written on drop");
+        assert!(
+            rec.files.iter().any(|f| f.contains("retmemk.mp4")),
+            "record tracks the torrent file: {:?}",
+            rec.files
+        );
+
+        let (status, v) = post_torrents(&app, json!({"action":"retention"})).await?;
+        assert_eq!(status, StatusCode::OK);
+        assert!(
+            v["records"]
+                .as_array()
+                .map(|a| !a.is_empty())
+                .unwrap_or(false),
+            "retention action lists records: {v}"
+        );
+
+        // Re-add clears the record: data is owned by the registry again.
+        let (addr2, srv2) = one_shot_http_server(meta).await?;
+        let (_, v2) = post_torrents(
+            &app,
+            json!({"action":"add","link":format!("http://{addr2}/r.torrent")}),
+        )
+        .await?;
+        assert_eq!(v2["hash"].as_str(), Some(h.as_str()), "same hash re-added");
+        srv2.abort();
+        assert!(
+            !crate::retention::load(&rpath)
+                .records
+                .iter()
+                .any(|r| r.hash == h),
+            "record cleared on re-add"
+        );
+        Ok(())
+    }
+
+    /// Orphans: files in the storage root without a registry entry or a
+    /// retention record are listed by `orphans` and removed by
+    /// `clean_orphans`; owned data is never touched.
+    #[tokio::test]
+    async fn orphans_listed_and_cleaned_keeps_owned() -> anyhow::Result<()> {
+        let data: Vec<u8> = (0..640u32)
+            .flat_map(|i| Sha256::digest(i.wrapping_mul(13).to_le_bytes()))
+            .take(2048)
+            .collect();
+        let meta = fixture_named(&data, 1024, "owned.bin").await?;
+        let client = tempfile::tempdir()?;
+        let state_dir = client.path().join("state");
+        std::fs::create_dir_all(&state_dir)?;
+        let core_root = client.path().join("core");
+        let core = Arc::new(TorrentCore::new(core_root.clone()).await?);
+        let st = Media {
+            state_dir: Some(state_dir),
+            ..state_with_delete(core, None, None)
+        };
+        let app = Router::new()
+            .route("/torrents", post(torrents))
+            .with_state(st);
+
+        let (addr, srv) = one_shot_http_server(meta).await?;
+        let (_, v) = post_torrents(
+            &app,
+            json!({"action":"add","link":format!("http://{addr}/o.torrent")}),
+        )
+        .await?;
+        let _added: &str = v["hash"].as_str().expect("hash");
+        srv.abort();
+        std::fs::write(core_root.join("junk.bin"), b"junk")?;
+
+        let (status, v) = post_torrents(&app, json!({"action":"orphans"})).await?;
+        assert_eq!(status, StatusCode::OK);
+        let paths: Vec<String> = v["orphans"]
+            .as_array()
+            .map(|a| {
+                a.iter()
+                    .filter_map(|o| o["path"].as_str().map(str::to_string))
+                    .collect()
+            })
+            .unwrap_or_default();
+        assert!(
+            paths.iter().any(|p| p.ends_with("junk.bin")),
+            "junk listed as orphan: {paths:?}"
+        );
+        assert!(
+            !paths.iter().any(|p| p.contains("owned.bin")),
+            "registered file is not an orphan: {paths:?}"
+        );
+
+        let (status, v) = post_torrents(&app, json!({"action":"clean_orphans"})).await?;
+        assert_eq!(status, StatusCode::OK);
+        assert_eq!(v["removed"].as_u64(), Some(1), "junk removed: {v}");
+        assert!(!core_root.join("junk.bin").exists(), "junk gone");
+        let mut after = Vec::new();
+        list_file_names(&core_root, &mut after);
+        assert!(
+            after.contains(&"owned.bin".to_string()),
+            "owned file untouched: {after:?}"
         );
         Ok(())
     }
