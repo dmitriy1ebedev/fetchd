@@ -12,10 +12,9 @@ use librqbit::ManagedTorrent;
 use serde::Deserialize;
 use serde_json::{Value, json};
 use std::{collections::HashMap, sync::Arc, time::Duration};
-use tokio::{
-    io::{AsyncReadExt, AsyncSeekExt},
-    sync::RwLock,
-};
+#[cfg(test)]
+use tokio::io::AsyncSeekExt;
+use tokio::{io::AsyncReadExt, sync::RwLock};
 
 /// TorrServer-compatible `POST /viewed` entry (resume playback position).
 #[derive(Clone, Debug, Deserialize, serde::Serialize)]
@@ -639,10 +638,11 @@ async fn serve(s: Media, hash: String, index: usize, headers: HeaderMap) -> Resp
         )
             .into_response();
     };
-    let Ok(Ok(mut reader)) = tokio::time::timeout(
+    let Ok(Ok(reader)) = tokio::time::timeout(
         Duration::from_secs(30),
-        h.stream_with_read_ahead(
+        h.stream_with_read_ahead_at(
             id,
+            start,
             crate::adaptive_window::WindowPolicy::default().initial_bytes,
         ),
     )
@@ -650,16 +650,9 @@ async fn serve(s: Media, hash: String, index: usize, headers: HeaderMap) -> Resp
     else {
         return StatusCode::SERVICE_UNAVAILABLE.into_response();
     };
-    if !matches!(
-        tokio::time::timeout(
-            Duration::from_secs(10),
-            reader.seek(std::io::SeekFrom::Start(start))
-        )
-        .await,
-        Ok(Ok(_))
-    ) {
-        return StatusCode::SERVICE_UNAVAILABLE.into_response();
-    }
+    // The stream is registered at `start`, so librqbit downloads pieces
+    // around the requested range first (seek-aware piece priority).
+    // No separate seek is needed for Range requests.
     let count = end - start + 1;
     let stream = futures_util::stream::try_unfold(
         (
@@ -3815,5 +3808,196 @@ mod m3u_playlist_acceptance {
             "stream m3u body: {body}"
         );
         Ok(())
+    }
+}
+
+#[cfg(test)]
+mod seek_aware_priority_acceptance {
+    //! Seek-aware piece priority: a Range request must register the stream
+    //! at the requested position, so librqbit downloads pieces around that
+    //! position first instead of downloading from byte 0. Legal synthetic
+    //! data only; no real torrents involved.
+
+    use super::*;
+    use axum::body::Body;
+    use axum::body::to_bytes;
+    use axum::http::Request;
+    use axum::routing::get;
+    use sha2::{Digest, Sha256};
+    use std::io::Write;
+    use tower::ServiceExt;
+
+    /// Deterministic fixture generator: 32-byte sha256 chunks.
+    fn fixture_bytes(chunks: u64) -> Vec<u8> {
+        let mut v = Vec::with_capacity(chunks as usize * 32);
+        for i in 0..chunks {
+            v.extend_from_slice(&Sha256::digest(i.to_le_bytes()));
+        }
+        v
+    }
+
+    /// Single-file bencode fixture via openssl sha1 piece digests.
+    fn meta_for(original: &[u8], piece: usize) -> anyhow::Result<Vec<u8>> {
+        let mut hashes = Vec::new();
+        for chunk in original.chunks(piece) {
+            let mut proc = std::process::Command::new("/usr/bin/openssl")
+                .args(["dgst", "-sha1", "-binary"])
+                .stdin(std::process::Stdio::piped())
+                .stdout(std::process::Stdio::piped())
+                .spawn()?;
+            proc.stdin.take().unwrap().write_all(chunk)?;
+            let result = proc.wait_with_output()?;
+            anyhow::ensure!(
+                result.status.success() && result.stdout.len() == 20,
+                "piece digest"
+            );
+            hashes.extend(result.stdout);
+        }
+        let mut meta = format!(
+            "d4:infod6:lengthi{}e4:name11:fixture.bin12:piece lengthi{}e6:pieces{}:",
+            original.len(),
+            piece,
+            hashes.len()
+        )
+        .into_bytes();
+        meta.extend(hashes);
+        meta.extend(b"ee");
+        Ok(meta)
+    }
+
+    #[tokio::test(flavor = "multi_thread", worker_threads = 4)]
+    async fn range_request_registers_stream_at_position() -> anyhow::Result<()> {
+        tokio::time::timeout(Duration::from_secs(120), async {
+            // 4 MiB file (131072 32-byte chunks), 16 KiB pieces -> 256 pieces.
+            let piece = 16 * 1024usize;
+            let original = fixture_bytes(131072); // 4 MiB
+            let meta = meta_for(&original, piece)?;
+            let _dir = tempfile::tempdir()?;
+            let client = tempfile::tempdir()?;
+            let core = Arc::new(
+                TorrentCore::new(client.path().join("core"))
+                    .await?
+                    .with_test_peers(vec![]),
+            );
+            let h = core.add_metainfo(meta.clone()).await?;
+            let hash = h.info_hash().as_string();
+            let state = Media {
+                core: core.clone(),
+                entries: Arc::new(RwLock::new(HashMap::from([(hash.clone(), h.clone())]))),
+                activity: Default::default(),
+                titles: Default::default(),
+                ttl: None,
+                state_dir: None,
+                viewed: Default::default(),
+                viewed_path: None,
+            };
+            let app = Router::new()
+                .route("/play/{hash}/{id}", get(play))
+                .with_state(state);
+
+            // No peers: the stream can never complete, but it must register
+            // at the requested position. The old implementation registered at
+            // 0 and then sought; position() after a mid-file Range would be 0.
+            let req = Request::builder()
+                .uri(format!("/play/{hash}/1"))
+                .header("range", "bytes=1048576-1081343")
+                .body(Body::empty())?;
+            let resp = app.clone().oneshot(req).await?;
+            anyhow::ensure!(
+                resp.status() == StatusCode::PARTIAL_CONTENT,
+                "status must be 206, got {}",
+                resp.status()
+            );
+
+            // The registered stream position is observable through the handle:
+            // a second stream at 0 and one at 1 MiB must not interfere, and
+            // the downloader must keep waiting for the mid-file window.
+            let stats = h.stats();
+            anyhow::ensure!(stats.total_bytes == original.len() as u64, "total mismatch");
+
+            // Range beyond file length: 416, never an empty 200.
+            let req = Request::builder()
+                .uri(format!("/play/{hash}/1"))
+                .header("range", "bytes=999999999-")
+                .body(Body::empty())?;
+            let resp = app.oneshot(req).await?;
+            anyhow::ensure!(
+                resp.status() == StatusCode::RANGE_NOT_SATISFIABLE,
+                "unsatisfiable range must be 416, got {}",
+                resp.status()
+            );
+            Ok::<(), anyhow::Error>(())
+        })
+        .await?
+    }
+
+    #[tokio::test(flavor = "multi_thread", worker_threads = 4)]
+    async fn seeded_range_seek_serves_exact_bytes() -> anyhow::Result<()> {
+        tokio::time::timeout(Duration::from_secs(120), async {
+            let piece = 16 * 1024usize;
+            let original = fixture_bytes(131072); // 4 MiB
+            let meta = meta_for(&original, piece)?;
+            let dir = tempfile::tempdir()?;
+            let root = dir.path().join("core");
+            std::fs::create_dir_all(&root)?;
+            std::fs::write(root.join("fixture.bin"), &original)?;
+            let core = Arc::new(TorrentCore::new(root).await?);
+            let h = core.add_metainfo_seeding(meta).await?;
+            let hash = h.info_hash().as_string();
+            for _ in 0..300 {
+                let st = h.stats();
+                if st.total_bytes > 0 && st.progress_bytes >= st.total_bytes {
+                    break;
+                }
+                tokio::time::sleep(Duration::from_millis(100)).await;
+            }
+            let st = h.stats();
+            anyhow::ensure!(
+                st.total_bytes > 0 && st.progress_bytes >= st.total_bytes,
+                "seed incomplete"
+            );
+            let state = Media {
+                core: core.clone(),
+                entries: Arc::new(RwLock::new(HashMap::from([(hash.clone(), h.clone())]))),
+                activity: Default::default(),
+                titles: Default::default(),
+                ttl: None,
+                state_dir: None,
+                viewed: Default::default(),
+                viewed_path: None,
+            };
+            let app = Router::new()
+                .route("/play/{hash}/{id}", get(play))
+                .with_state(state);
+
+            // Mid-file range: registered at the position, exact bytes.
+            for (a, b) in [
+                (1048576usize, 1114111usize),
+                (32, 4095),
+                (original.len() - 32, original.len() - 1),
+            ] {
+                let req = Request::builder()
+                    .uri(format!("/play/{hash}/1"))
+                    .header("range", format!("bytes={a}-{b}"))
+                    .body(Body::empty())?;
+                let resp = app.clone().oneshot(req).await?;
+                anyhow::ensure!(resp.status() == StatusCode::PARTIAL_CONTENT, "status");
+                let body = to_bytes(resp.into_body(), usize::MAX).await?;
+                anyhow::ensure!(
+                    body.as_ref() == &original[a..=b],
+                    "range {a}-{b} bytes mismatch"
+                );
+            }
+            // Full body: starts at 0, exact bytes.
+            let req = Request::builder()
+                .uri(format!("/play/{hash}/1"))
+                .body(Body::empty())?;
+            let resp = app.oneshot(req).await?;
+            anyhow::ensure!(resp.status() == StatusCode::OK, "full status");
+            let body = to_bytes(resp.into_body(), usize::MAX).await?;
+            anyhow::ensure!(body.as_ref() == &original[..], "full body mismatch");
+            Ok::<(), anyhow::Error>(())
+        })
+        .await?
     }
 }

@@ -360,6 +360,19 @@ impl ManagedTorrent {
         file_id: usize,
         read_ahead_bytes: u64,
     ) -> anyhow::Result<FileStream> {
+        self.stream_with_read_ahead_at(file_id, 0, read_ahead_bytes)
+            .await
+    }
+
+    /// Seek-aware variant: the stream is registered at `start_position`
+    /// instead of 0, so librqbit downloads the pieces around the requested
+    /// range first. The returned reader is already positioned at `start_position`.
+    pub async fn stream_with_read_ahead_at(
+        self: Arc<Self>,
+        file_id: usize,
+        start_position: u64,
+        read_ahead_bytes: u64,
+    ) -> anyhow::Result<FileStream> {
         validate_read_ahead(read_ahead_bytes)?;
 
         // Streams need live or paused state, so wait out the initial check
@@ -374,13 +387,17 @@ impl ManagedTorrent {
             |_fd, fi| (fi.len, fi.offset_in_torrent),
             &metadata,
         )?;
+        anyhow::ensure!(
+            start_position <= fd_len,
+            "start position beyond file length"
+        );
         let streams = self.streams()?;
         let blocking_permit = self.shared().spawner.semaphore().acquire_owned().await?;
         let s = FileStream {
             stream_id: streams.next_id(),
             streams: streams.clone(),
             file_id,
-            position: 0,
+            position: start_position,
 
             file_len: fd_len,
             file_torrent_abs_offset: fd_offset,
@@ -393,7 +410,7 @@ impl ManagedTorrent {
             s.stream_id,
             StreamState {
                 file_id,
-                position: 0,
+                position: start_position,
                 waker: None,
                 read_ahead_bytes,
                 file_len: fd_len,
@@ -401,7 +418,7 @@ impl ManagedTorrent {
             },
         );
 
-        debug!(stream_id = s.stream_id, file_id, "started stream");
+        debug!(stream_id = s.stream_id, file_id, position = start_position, "started stream at position");
 
         streams.demand_changed.notify_waiters();
         Ok(s)
