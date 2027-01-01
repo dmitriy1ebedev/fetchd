@@ -276,7 +276,10 @@ fn pending_status(hash: &str, title: Option<&str>, state: &str) -> Value {
         "upload_speed": 0,
         "uploaded_bytes": 0,
         "loaded_size": 0,
-        "torrent_size": 0
+        "torrent_size": 0,
+        "active_peers": 0,
+        "total_peers": 0,
+        "connected_seeders": 0
     })
 }
 
@@ -346,9 +349,24 @@ fn status(h: &ManagedTorrent, title: Option<&str>) -> Value {
         .as_ref()
         .map(|l| l.upload_speed.as_bytes())
         .unwrap_or_default();
+    // Lampa player info panel parity (owner 2027-01-01: TorrServer shows
+    // live-updating peer counts): TorrServer exposes active_peers,
+    // total_peers and connected_seeders from libtorrent stats; Lampa's
+    // info.js renders exactly these three. librqbit mapping: live peers,
+    // distinct peers ever seen (>= live), live seeders.
+    let (active_peers, total_peers, connected_seeders) = s
+        .live
+        .as_ref()
+        .map(|l| {
+            let p = &l.snapshot.peer_stats;
+            let active = p.live as u64;
+            let total = (p.seen as u64).max(active);
+            (active, total, p.live_seeders as u64)
+        })
+        .unwrap_or((0, 0, 0));
 
     let files=h.with_metadata(|m|m.file_infos.iter().enumerate().map(|(i,f)|json!({"id":i+1,"path":f.relative_filename.to_string_lossy(),"length":f.len})).collect::<Vec<_>>()).unwrap_or_default();
-    json!({"hash":h.info_hash().as_string(),"name":h.name(),"title":title.unwrap_or(h.name().as_deref().unwrap_or("")),"stat_string":s.state.to_string(),"download_speed":download_speed,"upload_speed":upload_speed,"uploaded_bytes":s.uploaded_bytes,"loaded_size":s.progress_bytes,"torrent_size":s.total_bytes,"file_stats":files})
+    json!({"hash":h.info_hash().as_string(),"name":h.name(),"title":title.unwrap_or(h.name().as_deref().unwrap_or("")),"stat_string":s.state.to_string(),"download_speed":download_speed,"upload_speed":upload_speed,"uploaded_bytes":s.uploaded_bytes,"loaded_size":s.progress_bytes,"torrent_size":s.total_bytes,"active_peers":active_peers,"total_peers":total_peers,"connected_seeders":connected_seeders,"file_stats":files})
 }
 async fn register(s: &Media, h: Arc<ManagedTorrent>, title: Option<&str>, seed: bool) -> Value {
     let hash = h.info_hash().as_string();
@@ -2180,6 +2198,23 @@ mod multipart_tcp_acceptance {
             assert_eq!(response.status().as_u16(),200);
             assert_eq!(&response.bytes().await?[..],&original[..]);
             println!("TCP_FULL_SHA256=PASS");
+            // Lampa player info panel polls the stream URL with `&stat` and
+            // renders `active_peers / total_peers • connected_seeders`
+            // (interaction/player/info.js:185). TorrServer answers these from
+            // libtorrent peer stats, so the number updates while playing
+            // (owner observation 2027-01-01). fetchd must expose the same
+            // counters from its live stats, or the panel shows 0/0 forever.
+            let response=http.get(format!("{base}/stream?link={hash}&index=1&stat")).bearer_auth(TEST_TOKEN).send().await?;
+            assert_eq!(response.status().as_u16(),200,"stat endpoint");
+            let stat_json:Value=response.json().await?;
+            let active=stat_json["active_peers"].as_u64().expect("active_peers must be present for the Lampa player info panel");
+            let total=stat_json["total_peers"].as_u64().expect("total_peers must be present for the Lampa player info panel");
+            let seeders=stat_json["connected_seeders"].as_u64().expect("connected_seeders must be present for the Lampa player info panel");
+            println!("PEER_STATS active={active} total={total} seeders={seeders}");
+            anyhow::ensure!(
+                total >= 1,
+                "seen peer must be tracked once a peer connection happened: {stat_json}"
+            );
             let response=http.head(format!("{base}/play/{hash}/1")).bearer_auth(TEST_TOKEN).send().await?;
             assert_eq!(response.status().as_u16(),200);
             assert_eq!(response.headers()["content-length"].to_str()?.parse::<usize>()?,original.len());
