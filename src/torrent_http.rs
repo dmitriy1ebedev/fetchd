@@ -32,6 +32,12 @@ struct Media {
     state_dir: Option<std::path::PathBuf>,
 }
 
+/// Compatibility root probe: Lampa/TorrServer clients check the server
+/// address with a plain GET; answer with a small JSON banner instead of 404.
+async fn root_status() -> Json<Value> {
+    Json(json!({"service": "fetchd", "status": "ok", "version": env!("CARGO_PKG_VERSION")}))
+}
+
 async fn guard(State(hash): State<[u8; 32]>, r: HttpRequest, n: Next) -> Response {
     if !api::bearer_valid(r.headers(), &hash) {
         return error(StatusCode::UNAUTHORIZED, "unauthorized");
@@ -760,6 +766,7 @@ pub fn router_with_state_dir(
     };
     spawn_reaper(state.clone());
     Router::new()
+        .route("/", get(root_status))
         .route("/echo", get(|| async { "fetchd-experimental" }))
         .route("/torrents", post(torrents))
         .route("/torrent/import", post(torrent_import))
@@ -2918,6 +2925,36 @@ mod torrserver_compat_acceptance {
             serde_json::from_slice(&raw)?
         };
         Ok((status, v))
+    }
+
+    #[tokio::test]
+    async fn root_status_answers_ok() -> anyhow::Result<()> {
+        let client = tempfile::tempdir()?;
+        let core = Arc::new(TorrentCore::new(client.path().join("root-core")).await?);
+        let hash: [u8; 32] = Sha256::digest(b"root-status-token").into();
+        let bearer = "Bearer ".to_string() + "root-status-token";
+        let mut hdrs = axum::http::HeaderMap::new();
+        hdrs.insert("authorization", bearer.parse().unwrap());
+        assert!(
+            api::bearer_valid(&hdrs, &hash),
+            "bearer_valid direct check failed"
+        );
+        let app = router(core, hash);
+        let req = axum::http::Request::builder()
+            .method("GET")
+            .uri("/")
+            .header("authorization", bearer.clone())
+            .body(Body::empty())?;
+        let resp = app.oneshot(req).await?;
+        let st = resp.status();
+        let raw = to_bytes(resp.into_body(), usize::MAX).await?;
+        if st != StatusCode::OK {
+            panic!("root status {st}: {}", String::from_utf8_lossy(&raw));
+        }
+        let v: Value = serde_json::from_slice(&raw)?;
+        assert_eq!(v["service"], "fetchd");
+        assert_eq!(v["status"], "ok");
+        Ok(())
     }
 
     #[tokio::test(flavor = "multi_thread", worker_threads = 4)]
