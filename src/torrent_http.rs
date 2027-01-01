@@ -2653,3 +2653,160 @@ mod seeding_acceptance {
         .await?
     }
 }
+
+#[cfg(test)]
+mod multi_file_selection_acceptance {
+    //! Multi-file torrents: the file list must be exposed with 1-based ids
+    //! and each file must be streamable independently (TorrServer-style
+    //! file selection). Legal synthetic data only.
+
+    use super::*;
+    use axum::body::Body;
+    use axum::body::to_bytes;
+    use axum::routing::get;
+    use sha2::{Digest, Sha256};
+    use tower::ServiceExt;
+
+    fn be(x: &[u8]) -> Vec<u8> {
+        let mut out = format!("{}:", x.len()).into_bytes();
+        out.extend_from_slice(x);
+        out
+    }
+
+    fn multi_fixture(f1: &[u8], f2: &[u8], piece: usize) -> anyhow::Result<Vec<u8>> {
+        use std::io::Write;
+        let data = [f1, f2].concat();
+        anyhow::ensure!(data.len() % piece == 0, "piece alignment");
+        let mut hashes = Vec::new();
+        for chunk in data.chunks(piece) {
+            let mut proc = std::process::Command::new("/usr/bin/openssl")
+                .args(["dgst", "-sha1", "-binary"])
+                .stdin(std::process::Stdio::piped())
+                .stdout(std::process::Stdio::piped())
+                .spawn()?;
+            proc.stdin.take().unwrap().write_all(chunk)?;
+            let result = proc.wait_with_output()?;
+            anyhow::ensure!(
+                result.status.success() && result.stdout.len() == 20,
+                "piece digest"
+            );
+            hashes.extend(result.stdout);
+        }
+        let file = |segs: &[&[u8]], len: usize| -> Vec<u8> {
+            // File dict keys sorted: length before path; path is a list of
+            // segments (librqbit rejects separators inside a segment).
+            let mut v = b"d6:lengthi".to_vec();
+            v.extend(len.to_string().into_bytes());
+            v.extend(b"e4:pathl");
+            for seg in segs {
+                v.extend(be(seg));
+            }
+            v.extend(b"ee");
+            v
+        };
+        // Bencode dict keys must be sorted: files, name, piece length, pieces.
+        let mut meta = b"d4:infod5:filesl".to_vec();
+        meta.extend(file(&[b"one.bin"], f1.len()));
+        meta.extend(file(&[b"sub", b"two.bin"], f2.len()));
+        meta.extend(b"e4:name5:multi12:piece lengthi");
+        meta.extend(piece.to_string().into_bytes());
+        meta.extend(b"e6:pieces");
+        meta.extend(be(&hashes));
+        meta.extend(b"ee");
+        Ok(meta)
+    }
+
+    #[tokio::test(flavor = "multi_thread", worker_threads = 4)]
+    async fn multi_file_list_and_select() -> anyhow::Result<()> {
+        tokio::time::timeout(Duration::from_secs(120), async {
+            let f1: Vec<u8> = (0..2048u32)
+                .flat_map(|i| Sha256::digest(i.to_le_bytes()))
+                .take(4096)
+                .collect();
+            let f2: Vec<u8> = (0..4096u32)
+                .flat_map(|i| Sha256::digest(i.wrapping_mul(7).to_le_bytes()))
+                .take(8192)
+                .collect();
+            let meta = multi_fixture(&f1, &f2, 2048)?;
+            let dir = tempfile::tempdir()?;
+            let root = dir.path().join("core");
+            // librqbit places multi-file torrents into a sub-folder named
+            // after the torrent ("multi"), so pre-place files there.
+            std::fs::create_dir_all(root.join("multi/sub"))?;
+            std::fs::write(root.join("multi/one.bin"), &f1)?;
+            std::fs::write(root.join("multi/sub/two.bin"), &f2)?;
+            let core = Arc::new(TorrentCore::new(root).await?);
+            let h = core.add_metainfo_seeding(meta).await?;
+            let hash = h.info_hash().as_string();
+            for _ in 0..300 {
+                let st = h.stats();
+                if st.total_bytes > 0 && st.progress_bytes >= st.total_bytes {
+                    break;
+                }
+                tokio::time::sleep(Duration::from_millis(100)).await;
+            }
+            let st = h.stats();
+            anyhow::ensure!(
+                st.total_bytes == (f1.len() + f2.len()) as u64
+                    && st.progress_bytes >= st.total_bytes,
+                "multi-file seeding incomplete: {} of {}",
+                st.progress_bytes,
+                st.total_bytes
+            );
+
+            // File list: 1-based ids, paths and lengths.
+            let files = h
+                .with_metadata(|m| {
+                    m.file_infos
+                        .iter()
+                        .enumerate()
+                        .map(|(i, f)| {
+                            json!({"id": i + 1, "path": f.relative_filename.to_string_lossy(), "length": f.len})
+                        })
+                        .collect::<Vec<_>>()
+                })
+                .unwrap_or_default();
+            anyhow::ensure!(files.len() == 2, "two files listed");
+            assert_eq!(files[0]["length"], f1.len());
+            assert_eq!(files[1]["length"], f2.len());
+
+            // Stream file 2 independently; bytes must match the pre-placed data.
+            let state = Media {
+                core: core.clone(),
+                entries: Arc::new(RwLock::new(HashMap::from([(hash.clone(), h.clone())]))),
+                activity: Default::default(),
+                ttl: None,
+                state_dir: None,
+            };
+            let app = || {
+                Router::new()
+                    .route("/play/{hash}/{id}", get(play))
+                    .with_state(state.clone())
+            };
+            let req = axum::http::Request::builder()
+                .method("GET")
+                .uri(format!("/play/{hash}/2"))
+                .header("range", format!("bytes={}-", f2.len() - 64))
+                .body(Body::empty())?;
+            let resp = app().oneshot(req).await?;
+            assert_eq!(resp.status(), StatusCode::PARTIAL_CONTENT);
+            let body = to_bytes(resp.into_body(), usize::MAX).await?;
+            assert_eq!(
+                body.as_ref(),
+                &f2[f2.len() - 64..],
+                "selected file streams correct tail bytes"
+            );
+
+            // Unknown file id: never an empty 200.
+            let req = axum::http::Request::builder()
+                .method("GET")
+                .uri(format!("/play/{hash}/3"))
+                .body(Body::empty())?;
+            let resp = app().oneshot(req).await?;
+            assert_eq!(resp.status(), StatusCode::NOT_FOUND);
+            let _ = state;
+            Ok::<(), anyhow::Error>(())
+        })
+        .await?
+    }
+}
