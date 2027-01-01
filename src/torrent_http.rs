@@ -129,22 +129,136 @@ async fn torrents(State(s): State<Media>, Json(r): Json<Request>) -> Response {
             let Some(link) = r.link else {
                 return error(StatusCode::BAD_REQUEST, "link required");
             };
-            if !link.starts_with("magnet:?") {
-                return error(StatusCode::BAD_REQUEST, "magnet only in experimental API");
-            }
-            match tokio::time::timeout(Duration::from_secs(30), s.core.add_magnet(&link)).await {
-                Ok(Ok(h)) => {
-                    let v = status(&h);
-                    s.entries.write().await.insert(h.info_hash().as_string(), h);
-                    Json(v).into_response()
-                }
-                _ => error(
-                    StatusCode::SERVICE_UNAVAILABLE,
-                    "torrent metadata unavailable",
-                ),
+            match add_link(&s, &link).await {
+                Ok(h) => Json(register(&s, h).await).into_response(),
+                Err((code, msg)) => error(code, &msg),
             }
         }
         _ => error(StatusCode::NOT_IMPLEMENTED, "action not implemented"),
+    }
+}
+
+const MAX_METAINFO_BYTES: usize = 8 * 1024 * 1024;
+
+fn trusted_agent_mode() -> bool {
+    std::env::var("FETCHD_NETWORK_MODE").as_deref() == Ok("trusted-agent")
+}
+
+fn is_bare_hash(link: &str) -> bool {
+    (link.len() == 40 && link.chars().all(|c| c.is_ascii_hexdigit()))
+        || (link.len() == 32
+            && link
+                .chars()
+                .all(|c| c.is_ascii_uppercase() || ('2'..='7').contains(&c)))
+}
+
+/// Fetch a .torrent document through the daemon's source policy: syntax
+/// validation, host allowlist, post-DNS address checks and re-validated
+/// redirects (credentials::apply_source_policy), hard 8 MiB cap.
+async fn fetch_metainfo(link: &str) -> Result<Vec<u8>, (StatusCode, String)> {
+    let forbidden = || (StatusCode::FORBIDDEN, "source not allowed".to_string());
+    let u = crate::source::Source::Http(link.to_string())
+        .resolve()
+        .map_err(|_| (StatusCode::BAD_REQUEST, "invalid source URL".to_string()))?;
+    if !crate::api::allowed_source(link, trusted_agent_mode()) {
+        return Err(forbidden());
+    }
+    let client = crate::credentials::apply_source_policy(reqwest::Client::builder())
+        .timeout(Duration::from_secs(30))
+        .build()
+        .map_err(|_| {
+            (
+                StatusCode::INTERNAL_SERVER_ERROR,
+                "client error".to_string(),
+            )
+        })?;
+    let resp = client.get(u).send().await.map_err(|_| {
+        (
+            StatusCode::SERVICE_UNAVAILABLE,
+            "torrent fetch failed".to_string(),
+        )
+    })?;
+    if !resp.status().is_success() {
+        return Err((
+            StatusCode::BAD_GATEWAY,
+            format!("torrent source status {}", resp.status()),
+        ));
+    }
+    if let Some(len) = resp.content_length()
+        && len > MAX_METAINFO_BYTES as u64
+    {
+        return Err((
+            StatusCode::PAYLOAD_TOO_LARGE,
+            "metainfo too large".to_string(),
+        ));
+    }
+    use futures_util::StreamExt;
+    let mut bytes = Vec::new();
+    let mut stream = resp.bytes_stream();
+    while let Some(chunk) = stream.next().await {
+        let chunk = chunk.map_err(|_| {
+            (
+                StatusCode::SERVICE_UNAVAILABLE,
+                "torrent fetch failed".to_string(),
+            )
+        })?;
+        if bytes.len() + chunk.len() > MAX_METAINFO_BYTES {
+            return Err((
+                StatusCode::PAYLOAD_TOO_LARGE,
+                "metainfo too large".to_string(),
+            ));
+        }
+        bytes.extend_from_slice(&chunk);
+    }
+    if bytes.is_empty() {
+        return Err((StatusCode::BAD_REQUEST, "empty metainfo".to_string()));
+    }
+    Ok(bytes)
+}
+
+/// Resolve an add/stream link into a registered torrent handle:
+/// magnet URI, policy-checked .torrent URL. Bare hashes are rejected
+/// explicitly (metadata resolution requires DHT, disabled in fetchd).
+async fn add_link(s: &Media, link: &str) -> Result<Arc<ManagedTorrent>, (StatusCode, String)> {
+    if link.starts_with("magnet:?") {
+        return match tokio::time::timeout(Duration::from_secs(30), s.core.add_magnet(link)).await {
+            Ok(Ok(h)) => Ok(h),
+            Ok(Err(e)) => {
+                tracing::warn!(error = %e, "torrent magnet rejected");
+                Err((
+                    StatusCode::SERVICE_UNAVAILABLE,
+                    "torrent metadata unavailable".to_string(),
+                ))
+            }
+            Err(_) => {
+                tracing::warn!("torrent magnet resolution timed out");
+                Err((
+                    StatusCode::GATEWAY_TIMEOUT,
+                    "torrent resolution timeout".to_string(),
+                ))
+            }
+        };
+    }
+    if is_bare_hash(link) {
+        return Err((
+            StatusCode::BAD_REQUEST,
+            "bare hash requires DHT (disabled in fetchd); provide magnet or .torrent".to_string(),
+        ));
+    }
+    let bytes = fetch_metainfo(link).await?;
+    match tokio::time::timeout(Duration::from_secs(30), s.core.add_metainfo(bytes)).await {
+        Ok(Ok(h)) => Ok(h),
+        Ok(Err(e)) => {
+            tracing::warn!(error = %e, "torrent metainfo rejected");
+            Err((StatusCode::BAD_REQUEST, "torrent rejected".to_string()))
+        }
+        Err(_) => {
+            tracing::warn!("torrent metainfo resolution timed out");
+            Err((
+                StatusCode::GATEWAY_TIMEOUT,
+                "torrent resolution timeout".to_string(),
+            ))
+        }
     }
 }
 fn range(raw: Option<&str>, len: u64) -> Option<(u64, u64, bool)> {
@@ -184,6 +298,7 @@ async fn serve(s: Media, hash: String, index: usize, headers: HeaderMap) -> Resp
         return (
             StatusCode::RANGE_NOT_SATISFIABLE,
             [("content-range", format!("bytes */{len}"))],
+            Json(json!({"error":"range not satisfiable"})),
         )
             .into_response();
     };
@@ -239,6 +354,7 @@ async fn serve(s: Media, hash: String, index: usize, headers: HeaderMap) -> Resp
     let mut response = Response::builder()
         .status(if partial { 206 } else { 200 })
         .header("accept-ranges", "bytes")
+        .header("etag", format!("\"{hash}/{index}\""))
         .header("content-type", "application/octet-stream")
         .header("content-length", count);
     if partial {
@@ -258,23 +374,25 @@ async fn stream(
     Query(q): Query<HashMap<String, String>>,
     headers: HeaderMap,
 ) -> Response {
-    let Some(mut hash) = q.get("link").cloned() else {
+    let Some(link) = q.get("link").cloned() else {
         return StatusCode::BAD_REQUEST.into_response();
     };
-    if hash.starts_with("magnet:?") {
-        match tokio::time::timeout(Duration::from_secs(30), s.core.add_magnet(&hash)).await {
-            Ok(Ok(h)) => {
-                hash = h.info_hash().as_string();
+    let hash = if s.entries.read().await.contains_key(&link) {
+        link
+    } else if is_bare_hash(&link) {
+        // Unknown infohash: metadata resolution requires DHT (disabled), so
+        // there is nothing to fetch -- report "not found", not "bad request".
+        return StatusCode::NOT_FOUND.into_response();
+    } else {
+        match add_link(&s, &link).await {
+            Ok(h) => {
+                let hash = h.info_hash().as_string();
                 register(&s, h).await;
+                hash
             }
-            _ => {
-                return error(
-                    StatusCode::SERVICE_UNAVAILABLE,
-                    "magnet metadata unavailable",
-                );
-            }
+            Err((code, msg)) => return error(code, &msg),
         }
-    }
+    };
     if q.contains_key("stat") {
         return match s.entries.read().await.get(&hash) {
             Some(h) => Json(status(h)).into_response(),
@@ -451,6 +569,271 @@ mod native_acceptance {
             println!("FULL_SHA256=PASS");
             downloader.stop().await;
             server.stop().await;
+            Ok::<(), anyhow::Error>(())
+        })
+        .await??;
+        Ok(())
+    }
+}
+
+#[cfg(test)]
+mod add_link_etag_acceptance {
+    use super::*;
+    use axum::body::to_bytes;
+    use librqbit::{AddTorrent, AddTorrentOptions, ListenerOptions, Session, SessionOptions};
+    use sha2::{Digest, Sha256};
+    use tower::ServiceExt;
+
+    /// Deterministic fixture + independent bencode (SHA-1 pieces, like the wire protocol).
+    async fn fixture(original: &[u8], piece: usize) -> anyhow::Result<Vec<u8>> {
+        let mut hashes = Vec::new();
+        for chunk in original.chunks(piece) {
+            use std::io::Write;
+            let mut proc = std::process::Command::new("/usr/bin/openssl")
+                .args(["dgst", "-sha1", "-binary"])
+                .stdin(std::process::Stdio::piped())
+                .stdout(std::process::Stdio::piped())
+                .spawn()?;
+            proc.stdin.take().unwrap().write_all(chunk)?;
+            let result = proc.wait_with_output()?;
+            anyhow::ensure!(
+                result.status.success() && result.stdout.len() == 20,
+                "piece digest"
+            );
+            hashes.extend(result.stdout);
+        }
+        let mut meta = format!(
+            "d4:infod6:lengthi{}e4:name11:fixture.bin12:piece lengthi{}e6:pieces{}:",
+            original.len(),
+            piece,
+            hashes.len()
+        )
+        .into_bytes();
+        meta.extend(hashes);
+        meta.extend(b"ee");
+        Ok(meta)
+    }
+
+    /// One-shot raw HTTP server delivering `body` to the first request.
+    async fn one_shot_http_server(
+        body: Vec<u8>,
+    ) -> anyhow::Result<(std::net::SocketAddr, tokio::task::JoinHandle<()>)> {
+        let listener = tokio::net::TcpListener::bind("127.0.0.1:0").await?;
+        let addr = listener.local_addr()?;
+        let handle = tokio::spawn(async move {
+            if let Ok((mut sock, _)) = listener.accept().await {
+                use tokio::io::{AsyncReadExt, AsyncWriteExt};
+                let mut buf = [0u8; 1024];
+                let _ = sock.read(&mut buf).await;
+                let head = format!(
+                    "HTTP/1.1 200 OK\r\ncontent-length: {}\r\nconnection: close\r\n\r\n",
+                    body.len()
+                );
+                let _ = sock.write_all(head.as_bytes()).await;
+                let _ = sock.write_all(&body).await;
+                let _ = sock.shutdown().await;
+            }
+        });
+        Ok((addr, handle))
+    }
+
+    fn state(core: Arc<TorrentCore>) -> Media {
+        Media {
+            core,
+            entries: Default::default(),
+        }
+    }
+
+    #[tokio::test(flavor = "multi_thread", worker_threads = 4)]
+    async fn add_torrent_url_follows_source_policy() -> anyhow::Result<()> {
+        tokio::time::timeout(Duration::from_secs(60), async {
+            let original: Vec<u8> = (0..4096u32)
+                .flat_map(|i| Sha256::digest(i.to_le_bytes()))
+                .collect();
+            let meta = fixture(&original, 1024).await?;
+            // Phase 1: loopback fixture via the explicit test-only allowlist
+            // (same mechanism as the jobs API acceptance tests).
+            // Safety: tests run in one process and only touch fetchd env vars.
+            unsafe {
+                std::env::set_var("FETCHD_ALLOWED_SOURCE_HOSTS", "127.0.0.1");
+                std::env::remove_var("FETCHD_NETWORK_MODE");
+            }
+            let (addr, srv) = one_shot_http_server(meta.clone()).await?;
+            let client = tempfile::tempdir()?;
+            let core = Arc::new(TorrentCore::new(client.path().join("core")).await?);
+            let st = state(core.clone());
+            let entries = st.entries.clone();
+            let app = Router::new()
+                .route("/torrents", post(torrents))
+                .with_state(st);
+            let req = axum::http::Request::builder()
+                .method("POST")
+                .uri("/torrents")
+                .header("content-type", "application/json")
+                .body(Body::from(
+                    serde_json::json!({"action":"add","link":format!("http://{addr}/fixture.torrent")}).to_string(),
+                ))?;
+            let resp = app.clone().oneshot(req).await?;
+            assert_eq!(resp.status(), StatusCode::OK);
+            let body = to_bytes(resp.into_body(), usize::MAX).await?;
+            let v: serde_json::Value = serde_json::from_slice(&body)?;
+            let hash = v["hash"].as_str().expect("hash").to_string();
+            anyhow::ensure!(hash.len() == 40, "info hash format");
+            assert!(entries.read().await.contains_key(&hash), "entry registered");
+            srv.abort();
+            // Phase 2: production semantics (trusted-agent): loopback source is
+            // rejected without an explicit allowlist entry (post-DNS policy).
+            unsafe {
+                std::env::remove_var("FETCHD_ALLOWED_SOURCE_HOSTS");
+                std::env::set_var("FETCHD_NETWORK_MODE", "trusted-agent");
+            }
+            let (addr2, srv2) = one_shot_http_server(meta.clone()).await?;
+            let req = axum::http::Request::builder()
+                .method("POST")
+                .uri("/torrents")
+                .header("content-type", "application/json")
+                .body(Body::from(
+                    serde_json::json!({"action":"add","link":format!("http://{addr2}/fixture.torrent")}).to_string(),
+                ))?;
+            let resp = app.oneshot(req).await?;
+            assert_eq!(resp.status(), StatusCode::FORBIDDEN, "loopback denied in trusted-agent");
+            srv2.abort();
+            unsafe { std::env::remove_var("FETCHD_NETWORK_MODE") };
+            Ok::<(), anyhow::Error>(())
+        })
+        .await??;
+        Ok(())
+    }
+
+    #[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+    async fn add_rejects_bare_hash_without_dht() -> anyhow::Result<()> {
+        let client = tempfile::tempdir()?;
+        let core = Arc::new(TorrentCore::new(client.path().join("core")).await?);
+        let app = Router::new()
+            .route("/torrents", post(torrents))
+            .with_state(state(core));
+        let req = axum::http::Request::builder()
+            .method("POST")
+            .uri("/torrents")
+            .header("content-type", "application/json")
+            .body(Body::from(
+                serde_json::json!({"action":"add","link":"ab".repeat(20)}).to_string(),
+            ))?;
+        let resp = app.oneshot(req).await?;
+        assert_eq!(resp.status(), StatusCode::BAD_REQUEST);
+        let body = to_bytes(resp.into_body(), usize::MAX).await?;
+        let v: serde_json::Value = serde_json::from_slice(&body)?;
+        assert!(v["error"].as_str().is_some_and(|e| e.contains("bare hash")));
+        Ok(())
+    }
+
+    #[tokio::test(flavor = "multi_thread", worker_threads = 4)]
+    async fn play_etag_stable_and_no_empty_200() -> anyhow::Result<()> {
+        tokio::time::timeout(Duration::from_secs(120), async {
+            let mut original = Vec::with_capacity(4 * 1024 * 1024);
+            for i in 0u32..65536 {
+                original.extend_from_slice(&Sha256::digest(i.to_le_bytes()));
+            }
+            let meta = fixture(&original, 65536).await?;
+            let seed = tempfile::tempdir()?;
+            // Seed must own the complete file up front, like the other
+            // loopback fixtures; otherwise it has no data to complete.
+            std::fs::write(seed.path().join("fixture.bin"), &original)?;
+            let client = tempfile::tempdir()?;
+            let server = Session::new_with_opts(
+                seed.path().into(),
+                SessionOptions {
+                    dht: None,
+                    persistence: None,
+                    listen: Some(ListenerOptions {
+                        listen_addr: "127.0.0.1:0".parse()?,
+                        ipv4_only: true,
+                        ..Default::default()
+                    }),
+                    ..Default::default()
+                },
+            )
+            .await?;
+            let sh = server
+                .add_torrent(
+                    AddTorrent::from_bytes(meta.clone()),
+                    Some(AddTorrentOptions {
+                        overwrite: true,
+                        ..Default::default()
+                    }),
+                )
+                .await?
+                .into_handle()
+                .unwrap();
+            sh.wait_until_completed().await?;
+            eprintln!("[etag-test] seed completed");
+            let peer = server.listen_addr().unwrap();
+            let downloader = Session::new_with_opts(
+                client.path().into(),
+                SessionOptions {
+                    dht: None,
+                    persistence: None,
+                    ..Default::default()
+                },
+            )
+            .await?;
+            let h = downloader
+                .add_torrent(
+                    AddTorrent::from_bytes(meta),
+                    Some(AddTorrentOptions {
+                        initial_peers: Some(vec![peer]),
+                        ..Default::default()
+                    }),
+                )
+                .await?
+                .into_handle()
+                .unwrap();
+            let hash = h.info_hash().as_string();
+            eprintln!("[etag-test] downloader added, hash={hash}");
+            let core = Arc::new(TorrentCore::new(client.path().join("unused-core")).await?);
+            let st = Media {
+                core,
+                entries: Arc::new(RwLock::new(HashMap::from([(hash.clone(), h.clone())]))),
+            };
+            let app = Router::new()
+                .route("/play/{hash}/{id}", get(play))
+                .with_state(st);
+            let mut etags = Vec::new();
+            for _ in 0..2 {
+                let req = axum::http::Request::builder()
+                    .uri(format!("/play/{hash}/1"))
+                    .header("range", "bytes=0-65535")
+                    .body(Body::empty())?;
+                let resp = app.clone().oneshot(req).await?;
+                assert_eq!(resp.status(), StatusCode::PARTIAL_CONTENT);
+                etags.push(
+                    resp.headers()
+                        .get("etag")
+                        .and_then(|v| v.to_str().ok())
+                        .map(|s| s.to_string()),
+                );
+            }
+            assert!(etags[0].is_some(), "etag present");
+            assert_eq!(etags[0], etags[1], "etag stable");
+            assert!(etags[0].as_deref().unwrap().contains(&hash));
+            // Unsatisfiable range: explicit 416 with a JSON body, never an empty 200.
+            let req = axum::http::Request::builder()
+                .uri(format!("/play/{hash}/1"))
+                .header("range", "bytes=999999999-")
+                .body(Body::empty())?;
+            let resp = app.clone().oneshot(req).await?;
+            assert_eq!(resp.status(), StatusCode::RANGE_NOT_SATISFIABLE);
+            let body = to_bytes(resp.into_body(), usize::MAX).await?;
+            assert!(!body.is_empty());
+            // Unknown file id: 400/404, again never an empty 200.
+            let req = axum::http::Request::builder()
+                .uri(format!("/play/{hash}/0"))
+                .body(Body::empty())?;
+            let resp = app.oneshot(req).await?;
+            assert_ne!(resp.status(), StatusCode::OK);
+            downloader.stop().await;
+            server.stop().await;
+            eprintln!("[etag-test] done");
             Ok::<(), anyhow::Error>(())
         })
         .await??;

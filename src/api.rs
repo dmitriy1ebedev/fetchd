@@ -447,6 +447,16 @@ fn router_inner(s: Api, runtime: Option<RuntimeConfig>) -> Router {
         .with_state(s)
 }
 
+/// Source policy gate for user-supplied URLs.
+///
+/// Two modes, selected by `FETCHD_NETWORK_MODE`:
+/// - default (non-trusted): only `http://127.0.0.1:<explicit port>` fixtures.
+/// - `trusted-agent`: public http(s) hosts; loopback/private/link-local/CGNAT
+///   and metadata ranges are denied unless explicitly listed in
+///   `FETCHD_ALLOWED_SOURCE_HOSTS` (re-checked post-DNS by
+///   credentials::apply_source_policy).
+///
+/// Syntactic check here; the network layer re-validates resolved addresses.
 pub fn allowed_source(raw: &str, trusted_agent: bool) -> bool {
     let Ok(u) = crate::source::Source::Http(raw.into()).resolve() else {
         return false;
