@@ -1012,6 +1012,15 @@ async fn serve(s: Media, hash: String, index: usize, headers: HeaderMap) -> Resp
     else {
         return StatusCode::NOT_FOUND.into_response();
     };
+    // Watched-file priority: restrict background downloading to the file
+    // being streamed so a 4K episode is not diluted by the rest of the
+    // pack (owner bug 2027-01-01: stalls while the whole pack downloads
+    // in parallel). Selection lasts until the next stream/add; the other
+    // files stay on disk and resume when re-selected.
+    let selected: std::collections::HashSet<usize> = [id].into_iter().collect();
+    if let Err(e) = s.core.select_files(&h, &selected).await {
+        tracing::warn!(error = %e, "stream file selection failed");
+    }
     let raw = match headers.get("range") {
         Some(v) => match v.to_str() {
             Ok(v) => Some(v),

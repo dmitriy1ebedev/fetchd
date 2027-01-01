@@ -209,6 +209,20 @@ impl TorrentCore {
     pub async fn remove_files(&self, handle: &Arc<ManagedTorrent>) -> Result<()> {
         self.session.delete(handle.id().into(), true).await
     }
+    /// Live file selection: restrict background downloading to the given
+    /// file indices only (librqbit `update_only_files`). The stream path
+    /// calls this for the watched file so it gets the full bandwidth
+    /// instead of being interleaved with the rest of a multi-file pack
+    /// (owner bug 2027-01-01: "подвисает при просмотре" while the whole
+    /// pack downloads in parallel). Unselected files stay on disk.
+    pub async fn select_files(
+        &self,
+        handle: &Arc<ManagedTorrent>,
+        files: &std::collections::HashSet<usize>,
+    ) -> Result<()> {
+        self.session.update_only_files(handle, files).await
+    }
+
     pub async fn pause(&self, handle: &Arc<ManagedTorrent>) -> Result<()> {
         self.session.pause(handle).await
     }
