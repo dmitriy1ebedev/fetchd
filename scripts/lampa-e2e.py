@@ -23,7 +23,7 @@ import urllib.error
 import urllib.request
 
 BASE = os.environ.get("LAMPA_E2E_BASE", "http://192.168.0.186:8091")
-FIXTURE_NAME = "lampa-e2e.bin"
+FIXTURE_NAME = "lampa-e2e.mkv"
 STAND_TORRENT_ROOT = os.environ.get(
     "LAMPA_E2E_TORRENT_ROOT", "/Users/dmitriy/server/fetchd-lampa/torrents"
 )
@@ -193,6 +193,25 @@ def main():
              f"filled={cache.get('Filled')}/{cache.get('Capacity')}")
     except Exception as e:
         step("stats: /cache reader-safe", False, str(e))
+
+    # 5b. m3u playlists (TorrServer compatibility)
+    try:
+        req = urllib.request.Request(f"{BASE}/playlist?hash={info_hash}")
+        with OPENER.open(req, timeout=15) as r:
+            playlist = r.read().decode()
+        step("playlist: media-only m3u",
+             playlist.startswith("#EXTM3U")
+             and f"/stream/{FIXTURE_NAME}?link={info_hash}&index=1&play" in playlist)
+    except Exception as e:
+        step("playlist: media-only m3u", False, str(e))
+    try:
+        req = urllib.request.Request(f"{BASE}/playlistall/all.m3u")
+        with OPENER.open(req, timeout=15) as r:
+            allm3u = r.read().decode()
+        step("playlistall: bundled m3u",
+             allm3u.startswith("#EXTM3U") and f"link={info_hash}&m3u&fn=file.m3u" in allm3u)
+    except Exception as e:
+        step("playlistall: bundled m3u", False, str(e))
 
     # cleanup: unregister so the stand stays tidy for the TV test
     try:

@@ -723,6 +723,7 @@ async fn stream(
     State(s): State<Media>,
     Query(q): Query<HashMap<String, String>>,
     headers: HeaderMap,
+    uri: axum::http::Uri,
 ) -> Response {
     let Some(link) = q.get("link").cloned() else {
         return StatusCode::BAD_REQUEST.into_response();
@@ -751,6 +752,15 @@ async fn stream(
             Some(h) => Json(status(h, titles.get(&hash).map(String::as_str))).into_response(),
             None => StatusCode::NOT_FOUND.into_response(),
         };
+    }
+    // TorrServer m3u mode: `/stream/<name>.m3u?link=...&m3u` returns the
+    // playlist instead of media bytes (used by playlistall links and players).
+    if q.contains_key("m3u") {
+        let h = s.entries.read().await.get(&hash).cloned();
+        let Some(h) = h else {
+            return StatusCode::NOT_FOUND.into_response();
+        };
+        return torrent_m3u(&s, &hash, &h, &q, &uri, &headers).await;
     }
     // TorrServer/Lampa send `play` or `preload`; both start the stream.
     if !q.contains_key("play") && !q.contains_key("preload") {
@@ -880,6 +890,173 @@ async fn viewed(State(s): State<Media>, Json(r): Json<ViewedRequest>) -> Respons
     Json(Value::Array(out)).into_response()
 }
 
+/// TorrServer-compatible `GET /playlist` and the `m3u` mode of `/stream`:
+/// per-torrent M3U with one entry per media file (TorrServer's
+/// GetMimeType whitelist; input-slave namesake merging is a documented
+/// deviation — subtitles are listed as regular entries).
+async fn playlist(
+    State(s): State<Media>,
+    Query(q): Query<HashMap<String, String>>,
+    uri: axum::http::Uri,
+    headers: HeaderMap,
+) -> Response {
+    let Some(hash) = q.get("hash").filter(|h| !h.is_empty()) else {
+        return error(StatusCode::BAD_REQUEST, "hash is empty");
+    };
+    let h = s.entries.read().await.get(hash).cloned();
+    let Some(h) = h else {
+        return StatusCode::NOT_FOUND.into_response();
+    };
+    torrent_m3u(&s, hash, &h, &q, &uri, &headers).await
+}
+
+/// TorrServer-compatible `GET /playlistall/all.m3u`: one bundled playlist
+/// entry per registered torrent pointing back at `/stream/<title>.m3u`.
+async fn playlist_all(
+    State(s): State<Media>,
+    uri: axum::http::Uri,
+    headers: HeaderMap,
+) -> Response {
+    let titles = s.titles.lock().unwrap_or_else(|e| e.into_inner()).clone();
+    let base = m3u_base(&uri, &headers);
+    let entries = s.entries.read().await;
+    let mut list = String::from("#EXTM3U\n");
+    for (hash, h) in entries.iter() {
+        let st = status(h, titles.get(hash).map(String::as_str));
+        let title = st["title"].as_str().unwrap_or(hash).replace('"', "");
+        list.push_str(&format!("#EXTINF:0 type=\"playlist\",{title}\n"));
+        list.push_str(&format!(
+            "{base}/stream/{}.m3u?link={hash}&m3u&fn=file.m3u\n",
+            percent_encode(&title)
+        ));
+    }
+    m3u_response(list, "all.m3u")
+}
+
+/// Media file extensions TorrServer lists in playlists (its GetMimeType
+/// whitelist); other files are skipped.
+fn is_media_path(path: &str) -> bool {
+    matches!(
+        path.rsplit_once('.')
+            .map(|(_, e)| e.to_ascii_lowercase())
+            .as_deref(),
+        Some(
+            // video
+            "mkv" | "mp4" | "avi" | "ts" | "m2ts" | "mov" | "wmv" | "flv" | "webm"
+            | "mpg" | "mpeg" | "m4v"
+            // audio
+            | "mp3" | "flac" | "aac" | "ogg" | "oga" | "mka" | "wav" | "opus" | "m4a"
+            // subtitles
+            | "srt" | "ass" | "ssa" | "sub" | "idx" | "vtt"
+        )
+    )
+}
+
+/// Percent-encode everything outside the unreserved set (path segments).
+fn percent_encode(s: &str) -> String {
+    let mut out = String::new();
+    for b in s.bytes() {
+        match b {
+            b'A'..=b'Z' | b'a'..=b'z' | b'0'..=b'9' | b'-' | b'_' | b'.' | b'~' => {
+                out.push(b as char)
+            }
+            _ => out.push_str(&format!("%{b:02X}")),
+        }
+    }
+    out
+}
+
+/// Scheme+host for links handed to players: proxy headers win, then the
+/// request URI (same intent as TorrServer's mediaBaseURL).
+fn m3u_base(uri: &axum::http::Uri, headers: &HeaderMap) -> String {
+    let host = headers
+        .get("host")
+        .and_then(|v| v.to_str().ok())
+        .map(str::to_string)
+        .or_else(|| uri.authority().map(|a| a.as_str().to_string()))
+        .unwrap_or_default();
+    let scheme = headers
+        .get("x-forwarded-proto")
+        .and_then(|v| v.to_str().ok())
+        .and_then(|v| v.split(',').next())
+        .map(|v| v.trim().to_string())
+        .unwrap_or_else(|| uri.scheme_str().unwrap_or("http").to_string());
+    format!("{scheme}://{host}")
+}
+
+fn m3u_response(body: String, name: &str) -> Response {
+    let name = name.replace('"', "");
+    let disposition =
+        axum::http::HeaderValue::from_str(&format!("attachment; filename=\"{name}\""))
+            .unwrap_or_else(|_| axum::http::HeaderValue::from_static("attachment"));
+    (
+        [
+            (
+                axum::http::header::CONTENT_TYPE,
+                axum::http::HeaderValue::from_static("audio/x-mpegurl"),
+            ),
+            (axum::http::header::CONTENT_DISPOSITION, disposition),
+        ],
+        body,
+    )
+        .into_response()
+}
+
+/// Build the per-torrent M3U body shared by `/playlist` and `/stream?...&m3u`.
+async fn torrent_m3u(
+    s: &Media,
+    hash: &str,
+    h: &Arc<ManagedTorrent>,
+    q: &HashMap<String, String>,
+    uri: &axum::http::Uri,
+    headers: &HeaderMap,
+) -> Response {
+    let titles = s.titles.lock().unwrap_or_else(|e| e.into_inner()).clone();
+    let st = status(h, titles.get(hash).map(String::as_str));
+    let files = st["file_stats"].as_array().cloned().unwrap_or_default();
+    let from = if let Some(idx) = q.get("index").and_then(|v| v.parse::<u64>().ok()) {
+        files
+            .iter()
+            .position(|f| f["id"].as_u64() == Some(idx))
+            .unwrap_or(0)
+    } else if q.contains_key("fromlast") {
+        let guard = s.viewed.lock().await;
+        guard
+            .iter()
+            .filter(|e| e.hash == hash)
+            .max_by(|a, b| {
+                a.timecode
+                    .partial_cmp(&b.timecode)
+                    .unwrap_or(std::cmp::Ordering::Equal)
+            })
+            .and_then(|e| {
+                files
+                    .iter()
+                    .position(|f| f["id"].as_u64() == Some(e.file_index as u64))
+            })
+            .unwrap_or(0)
+    } else {
+        0
+    };
+    let base = m3u_base(uri, headers);
+    let mut m3u = String::from("#EXTM3U\n");
+    for f in files.iter().skip(from) {
+        let path = f["path"].as_str().unwrap_or("");
+        if !is_media_path(path) {
+            continue;
+        }
+        let name = path.rsplit('/').next().unwrap_or(path);
+        m3u.push_str(&format!("#EXTINF:0,{name}\n"));
+        m3u.push_str(&format!(
+            "{base}/stream/{}?link={hash}&index={}&play\n",
+            percent_encode(name),
+            f["id"]
+        ));
+    }
+    let title = st["title"].as_str().unwrap_or("playlist");
+    m3u_response(m3u, &format!("{}.m3u", title.replace('"', "")))
+}
+
 pub fn router(core: Arc<TorrentCore>, token_hash: [u8; 32]) -> Router {
     router_with_state_dir(core, token_hash, None)
 }
@@ -910,6 +1087,9 @@ pub fn router_with_state_dir(
         .route("/settings", post(settings))
         .route("/cache", post(cache))
         .route("/viewed", post(viewed))
+        .route("/playlist", get(playlist))
+        .route("/playlist/{*fname}", get(playlist))
+        .route("/playlistall/all.m3u", get(playlist_all))
         .route("/torrent/import", post(torrent_import))
         .route(
             "/torrent/upload",
@@ -3400,6 +3580,239 @@ mod lampa_compat_acceptance {
             status,
             StatusCode::NOT_IMPLEMENTED,
             "preload must stream like play, got {status}"
+        );
+        Ok(())
+    }
+}
+
+#[cfg(test)]
+mod m3u_playlist_acceptance {
+    //! TorrServer-compatible m3u playlists: `GET /playlist`,
+    //! `GET /playlistall/all.m3u` and the `m3u` query on `/stream`.
+    //! Legal synthetic data only; no real torrents involved.
+
+    use super::*;
+    use axum::body::Body;
+    use axum::body::to_bytes;
+    use axum::http::Request;
+    use axum::routing::get;
+    use tower::ServiceExt;
+
+    fn be(x: &[u8]) -> Vec<u8> {
+        let mut out = format!("{}:", x.len()).into_bytes();
+        out.extend_from_slice(x);
+        out
+    }
+
+    /// Single-segment multi-file fixture; torrent name `m3utest`.
+    fn named_fixture(files: &[(&str, &[u8])], piece: usize) -> anyhow::Result<Vec<u8>> {
+        let data: Vec<u8> = files.iter().flat_map(|(_, d)| d.iter().copied()).collect();
+        anyhow::ensure!(
+            !data.is_empty() && data.len().is_multiple_of(piece),
+            "piece alignment"
+        );
+        let mut hashes = Vec::new();
+        for chunk in data.chunks(piece) {
+            use std::io::Write;
+            let mut proc = std::process::Command::new("/usr/bin/openssl")
+                .args(["dgst", "-sha1", "-binary"])
+                .stdin(std::process::Stdio::piped())
+                .stdout(std::process::Stdio::piped())
+                .spawn()?;
+            proc.stdin.take().unwrap().write_all(chunk)?;
+            let result = proc.wait_with_output()?;
+            anyhow::ensure!(
+                result.status.success() && result.stdout.len() == 20,
+                "piece digest"
+            );
+            hashes.extend(result.stdout);
+        }
+        let mut meta = b"d4:infod5:filesl".to_vec();
+        for (path, d) in files {
+            let mut v = b"d6:lengthi".to_vec();
+            v.extend(d.len().to_string().into_bytes());
+            v.extend(b"e4:pathl");
+            v.extend(be(path.as_bytes()));
+            v.extend(b"ee");
+            meta.extend(v);
+        }
+        let name = if files.len() == 1 {
+            files[0].0
+        } else {
+            "m3utest"
+        };
+        meta.extend(b"e4:name");
+        meta.extend(be(name.as_bytes()));
+        meta.extend(b"12:piece lengthi");
+        meta.extend(piece.to_string().into_bytes());
+        meta.extend(b"e6:pieces");
+        meta.extend(be(&hashes));
+        meta.extend(b"ee");
+        Ok(meta)
+    }
+
+    /// sha1 of the info dict (meta = "d4:info" + info + "e").
+    fn info_hash(meta: &[u8]) -> anyhow::Result<String> {
+        use std::io::Write;
+        let info = &meta[7..meta.len() - 1];
+        let mut proc = std::process::Command::new("/usr/bin/openssl")
+            .args(["dgst", "-sha1", "-binary"])
+            .stdin(std::process::Stdio::piped())
+            .stdout(std::process::Stdio::piped())
+            .spawn()?;
+        proc.stdin.take().unwrap().write_all(info)?;
+        let result = proc.wait_with_output()?;
+        anyhow::ensure!(result.status.success(), "sha1");
+        Ok(result.stdout.iter().map(|b| format!("{b:02x}")).collect())
+    }
+
+    async fn seeded_state(
+        files: &[(&str, &[u8])],
+        viewed: Vec<ViewedEntry>,
+    ) -> anyhow::Result<(tempfile::TempDir, Media, String)> {
+        let piece = 1024;
+        let meta = named_fixture(files, piece)?;
+        let dir = tempfile::tempdir()?;
+        let root = dir.path().join("core");
+        std::fs::create_dir_all(&root)?;
+        // librqbit places multi-file torrents into a torrent-named sub-folder;
+        // single-file torrents put the file (named after the torrent) in the root.
+        let tname = if files.len() == 1 {
+            files[0].0
+        } else {
+            "m3utest"
+        };
+        for (path, d) in files {
+            let dest = if files.len() == 1 {
+                root.join(tname)
+            } else {
+                root.join("m3utest").join(path)
+            };
+            std::fs::create_dir_all(dest.parent().unwrap())?;
+            std::fs::write(dest, d)?;
+        }
+        let core = Arc::new(TorrentCore::new(root).await?);
+        let h = core.add_metainfo_seeding(meta).await?;
+        let hash = h.info_hash().as_string();
+        for _ in 0..300 {
+            let st = h.stats();
+            if st.total_bytes > 0 && st.progress_bytes >= st.total_bytes {
+                break;
+            }
+            tokio::time::sleep(Duration::from_millis(100)).await;
+        }
+        let st = h.stats();
+        anyhow::ensure!(
+            st.total_bytes > 0 && st.progress_bytes >= st.total_bytes,
+            "seed incomplete"
+        );
+        let state = Media {
+            core: core.clone(),
+            entries: Arc::new(RwLock::new(HashMap::from([(hash.clone(), h)]))),
+            activity: Default::default(),
+            titles: Default::default(),
+            ttl: None,
+            state_dir: None,
+            viewed: Arc::new(tokio::sync::Mutex::new(viewed)),
+            viewed_path: None,
+        };
+        Ok((dir, state, hash))
+    }
+
+    fn app(state: Media) -> Router {
+        Router::new()
+            .route("/playlist", get(playlist))
+            .route("/playlist/{*fname}", get(playlist))
+            .route("/playlistall/all.m3u", get(playlist_all))
+            .route("/stream", get(stream))
+            .route("/stream/{*fname}", get(stream))
+            .with_state(state)
+    }
+
+    async fn get_text(app: &Router, uri: &str) -> anyhow::Result<(u16, String)> {
+        let req = Request::builder().uri(uri).body(Body::empty())?;
+        let resp = app.clone().oneshot(req).await?;
+        let status = resp.status().as_u16();
+        let body = to_bytes(resp.into_body(), usize::MAX).await?;
+        Ok((status, String::from_utf8_lossy(&body).into_owned()))
+    }
+
+    #[tokio::test]
+    async fn playlist_requires_hash_and_known_torrent() -> anyhow::Result<()> {
+        let (_dir, state, _hash) = seeded_state(&[("movie.mkv", &[7u8; 2048])], vec![]).await?;
+        let app = app(state);
+        let (status, _) = get_text(&app, "/playlist").await?;
+        anyhow::ensure!(status == 400, "missing hash must be 400, got {status}");
+        let (status, _) = get_text(&app, "/playlist?hash=deadbeef").await?;
+        anyhow::ensure!(status == 404, "unknown hash must be 404, got {status}");
+        Ok(())
+    }
+
+    #[tokio::test]
+    async fn playlist_lists_only_media_files_with_stream_links() -> anyhow::Result<()> {
+        let notes = vec![b'x'; 1024]; // piece-aligned synthetic non-media file
+        let (_dir, state, hash) = seeded_state(
+            &[("movie.mkv", &[3u8; 2048]), ("notes.txt", notes.as_slice())],
+            vec![],
+        )
+        .await?;
+        let app = app(state);
+        let (status, body) = get_text(&app, &format!("/playlist?hash={hash}")).await?;
+        anyhow::ensure!(status == 200, "status {status}");
+        anyhow::ensure!(body.starts_with("#EXTM3U"), "m3u header missing");
+        anyhow::ensure!(
+            body.contains(&format!("/stream/movie.mkv?link={hash}&index=1&play")),
+            "stream link missing: {body}"
+        );
+        anyhow::ensure!(!body.contains("notes.txt"), "non-media file listed: {body}");
+        Ok(())
+    }
+
+    #[tokio::test]
+    async fn playlist_fromlast_and_index_start_at_selected_file() -> anyhow::Result<()> {
+        let files: &[(&str, &[u8])] = &[("first.mkv", &[1u8; 1024]), ("second.mkv", &[2u8; 1024])];
+        let hash = info_hash(&named_fixture(files, 1024)?)?;
+        let (_dir, state, hash2) = seeded_state(
+            files,
+            vec![ViewedEntry {
+                hash: hash.clone(),
+                file_index: 2,
+                timecode: 12.0,
+            }],
+        )
+        .await?;
+        anyhow::ensure!(hash == hash2, "fixture hash mismatch");
+        let app = app(state);
+        let (_, fromlast) = get_text(&app, &format!("/playlist?hash={hash}&fromlast")).await?;
+        anyhow::ensure!(
+            fromlast.contains("index=2&play") && !fromlast.contains("index=1&play"),
+            "fromlast must start at file 2: {fromlast}"
+        );
+        let (_, indexed) = get_text(&app, &format!("/playlist?hash={hash}&index=2")).await?;
+        anyhow::ensure!(
+            indexed.contains("index=2&play") && !indexed.contains("index=1&play"),
+            "index must start at file 2: {indexed}"
+        );
+        Ok(())
+    }
+
+    #[tokio::test]
+    async fn playlistall_and_stream_m3u_return_playlists() -> anyhow::Result<()> {
+        let (_dir, state, hash) = seeded_state(&[("movie.mkv", &[9u8; 1024])], vec![]).await?;
+        let app = app(state);
+        let (status, all) = get_text(&app, "/playlistall/all.m3u").await?;
+        anyhow::ensure!(status == 200, "all status {status}");
+        anyhow::ensure!(
+            all.contains("type=\"playlist\"")
+                && all.contains(&format!("link={hash}&m3u&fn=file.m3u")),
+            "all.m3u entry missing: {all}"
+        );
+        let (status, body) =
+            get_text(&app, &format!("/stream/movie.mkv?link={hash}&index=1&m3u")).await?;
+        anyhow::ensure!(status == 200, "stream m3u status {status}");
+        anyhow::ensure!(
+            body.starts_with("#EXTM3U") && body.contains("index=1&play"),
+            "stream m3u body: {body}"
         );
         Ok(())
     }
