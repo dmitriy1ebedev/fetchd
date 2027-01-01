@@ -4,6 +4,95 @@ use librqbit::{
 };
 use std::{path::PathBuf, sync::Arc};
 
+/// Public trackers announced for EVERY torrent, mirroring TorrServer's
+/// default retracker behaviour (settings/btsets.go: RetrackersMode=1 appends
+/// the ngosang/trackerslist "best" list). Without them, magnet-only adds rely
+/// on DHT alone and popular swarms stay slow or unreachable.
+/// Snapshot of https://github.com/ngosang/trackerslist trackers_best.txt
+/// (2027-01-01); refresh deliberately, keep the list deduplicated.
+const DEFAULT_TRACKERS: &[&str] = &[
+    "http://tracker.dler.com:6969/announce",
+    "http://tracker.dler.org:6969/announce",
+    "http://tracker.edkj.club:6969/announce",
+    "http://tracker.qu.ax:6969/announce",
+    "http://tracker2.dler.org:80/announce",
+    "https://t1.hloli.org:443/announce",
+    "https://track3r.site:443/announce",
+    "https://tracker.aburaya.live:443/announce",
+    "udp://exodus.desync.com:6969/announce",
+    "udp://explodie.org:6969/announce",
+    "udp://open.demonii.com:1337/announce",
+    "udp://open.stealth.si:80/announce",
+    "udp://open.tracker.cl:1337/announce",
+    "udp://tracker-udp.gbitt.info:80/announce",
+    "udp://tracker.bittor.pw:1337/announce",
+    "udp://tracker.corpscorp.online:80/announce",
+    "udp://tracker.opentrackr.org:1337/announce",
+    "udp://tracker.startwork.cv:1337/announce",
+    "udp://tracker.theoks.net:6969/announce",
+    "udp://tracker.torrent.eu.org:451/announce",
+    // Russian public trackers: most owner swarms are RU-based (rutracker/rutor).
+    "udp://retracker.lanta.me:2710/announce",
+    "udp://retracker01-msk-virt.corbina.net:80/announce",
+];
+
+pub(crate) fn default_trackers() -> Vec<String> {
+    DEFAULT_TRACKERS.iter().map(|s| s.to_string()).collect()
+}
+
+/// Parse tracker URLs, dropping malformed entries silently (logged once).
+fn session_trackers(trackers: Option<Vec<String>>) -> std::collections::HashSet<reqwest::Url> {
+    trackers
+        .unwrap_or_default()
+        .into_iter()
+        .filter_map(|u| match u.parse() {
+            Ok(url) => Some(url),
+            Err(_) => {
+                tracing::warn!("ignoring malformed tracker url");
+                None
+            }
+        })
+        .collect()
+}
+
+/// Env overrides on top of the default list:
+/// - `FETCHD_TRACKERS`: comma-separated trackers appended after the defaults;
+/// - `FETCHD_TRACKERS_FILE`: file with one tracker URL per line (lines starting
+///   with `#` are comments), appended after `FETCHD_TRACKERS`;
+/// - `FETCHD_DISABLE_DEFAULT_TRACKERS=1`: drop the defaults entirely (None).
+pub(crate) fn trackers_from_env() -> Option<Vec<String>> {
+    if std::env::var("FETCHD_DISABLE_DEFAULT_TRACKERS")
+        .ok()
+        .as_deref()
+        == Some("1")
+    {
+        return None;
+    }
+    let mut v = default_trackers();
+    if let Ok(extra) = std::env::var("FETCHD_TRACKERS") {
+        v.extend(
+            extra
+                .split(',')
+                .map(str::trim)
+                .filter(|s| !s.is_empty())
+                .map(str::to_string),
+        );
+    }
+    if let Ok(path) = std::env::var("FETCHD_TRACKERS_FILE") {
+        match std::fs::read_to_string(&path) {
+            Ok(content) => v.extend(
+                content
+                    .lines()
+                    .map(str::trim)
+                    .filter(|l| !l.is_empty() && !l.starts_with('#'))
+                    .map(str::to_string),
+            ),
+            Err(e) => tracing::warn!(path = %path, error = %e, "FETCHD_TRACKERS_FILE unreadable"),
+        }
+    }
+    Some(v)
+}
+
 /// Shared native BitTorrent session. Its storage root must be dedicated
 /// to torrent data, not the published download directory.
 pub struct TorrentCore {
@@ -26,10 +115,10 @@ impl TorrentCore {
     }
 
     pub async fn new(root: PathBuf) -> Result<Self> {
-        Self::with_dht(root, Self::dht_wanted()).await
+        Self::with_dht(root, Self::dht_wanted(), trackers_from_env()).await
     }
 
-    async fn with_dht(root: PathBuf, dht: bool) -> Result<Self> {
+    async fn with_dht(root: PathBuf, dht: bool, trackers: Option<Vec<String>>) -> Result<Self> {
         tokio::fs::create_dir_all(&root).await?;
         let dht_enabled = dht;
         let session = Session::new_with_opts(
@@ -41,6 +130,8 @@ impl TorrentCore {
                     persistence: None,
                 }),
                 persistence: None,
+                // TorrServer parity: default public retracker list per session.
+                trackers: session_trackers(trackers),
                 ..Default::default()
             },
         )
@@ -118,6 +209,54 @@ impl TorrentCore {
 mod tests {
     use super::*;
 
+    /// Env overrides for the retracker list: disable switch and additions.
+    #[test]
+    fn trackers_env_overrides() {
+        unsafe { std::env::remove_var("FETCHD_DISABLE_DEFAULT_TRACKERS") };
+        unsafe { std::env::remove_var("FETCHD_TRACKERS") };
+        let t = trackers_from_env().expect("defaults on by default");
+        assert!(t.len() >= 20);
+        unsafe {
+            std::env::set_var("FETCHD_TRACKERS", "udp://127.0.0.1:1337/announce , ");
+        };
+        let t = trackers_from_env().unwrap();
+        assert!(t.iter().any(|u| u.contains("127.0.0.1")));
+        unsafe { std::env::set_var("FETCHD_DISABLE_DEFAULT_TRACKERS", "1") };
+        assert!(trackers_from_env().is_none());
+        unsafe { std::env::remove_var("FETCHD_DISABLE_DEFAULT_TRACKERS") };
+        unsafe { std::env::remove_var("FETCHD_TRACKERS") };
+        // file source: one tracker per line, comments and blanks ignored
+        let tmp = tempfile::tempdir().expect("tempdir");
+        let file = tmp.path().join("trackers.txt");
+        std::fs::write(&file, "# comment\nudp://10.0.0.1:1/announce\n\n  \n").expect("write");
+        unsafe { std::env::set_var("FETCHD_TRACKERS_FILE", &file) };
+        let t = trackers_from_env().unwrap();
+        assert!(t.iter().any(|u| u.contains("10.0.0.1")));
+        unsafe { std::env::remove_var("FETCHD_TRACKERS_FILE") };
+    }
+
+    /// TorrServer parity: every torrent also announces a built-in public
+    /// tracker list (retracker, ngosang/trackerslist "best"), because DHT-only
+    /// discovery is slow on popular swarms. Env overrides: FETCHD_TRACKERS
+    /// (comma-separated additions) and FETCHD_DISABLE_DEFAULT_TRACKERS=1.
+    #[test]
+    fn default_trackers_are_public_and_sane() {
+        let t = default_trackers();
+        assert!(
+            t.len() >= 10,
+            "need a real best-effort list, got {}",
+            t.len()
+        );
+        assert!(t.iter().any(|u| u.contains("opentrackr")));
+        assert!(t.iter().all(|u| u.starts_with("udp://")
+            || u.starts_with("http://")
+            || u.starts_with("https://")));
+        assert!(
+            (t.len() as u32) as usize == t.iter().collect::<std::collections::HashSet<_>>().len(),
+            "no duplicates"
+        );
+    }
+
     /// Test cores build DHT-off sessions; DHT on/off follows FETCHD_ENABLE_DHT.
     #[tokio::test]
     async fn dht_flag_follows_env() -> Result<()> {
@@ -125,7 +264,8 @@ mod tests {
         // env unset -> DHT off
         unsafe { std::env::remove_var("FETCHD_ENABLE_DHT") };
         assert!(!TorrentCore::dht_wanted());
-        let core = TorrentCore::new(tmp.path().join("dht-core")).await?;
+        // None trackers: hermetic run, no public tracker announces in tests.
+        let core = TorrentCore::with_dht(tmp.path().join("dht-core"), false, None).await?;
         assert!(!core.dht_enabled());
         // env set -> DHT on
         unsafe { std::env::set_var("FETCHD_ENABLE_DHT", "1") };
