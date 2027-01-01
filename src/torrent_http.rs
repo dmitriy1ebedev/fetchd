@@ -45,6 +45,9 @@ struct Request {
     link: Option<String>,
     hash: Option<String>,
     site: Option<String>,
+    /// Seed mode: hash-check files already in the torrent root (owner-provided).
+    #[serde(default)]
+    seed: bool,
 }
 #[derive(Deserialize)]
 struct ImportRequest {
@@ -166,7 +169,15 @@ impl futures_util::Stream for TrackedStream {
         }
     }
 }
-async fn upload(State(s): State<Media>, mut multipart: axum::extract::Multipart) -> Response {
+async fn upload(
+    State(s): State<Media>,
+    Query(q): Query<HashMap<String, String>>,
+    mut multipart: axum::extract::Multipart,
+) -> Response {
+    let seed = q
+        .get("seed")
+        .map(|v| v == "1" || v == "true")
+        .unwrap_or(false);
     let mut items = Vec::new();
     loop {
         let field = match multipart.next_field().await {
@@ -181,9 +192,15 @@ async fn upload(State(s): State<Media>, mut multipart: axum::extract::Multipart)
             Ok(b) if b.len() <= 8 * 1024 * 1024 => b,
             _ => return error(StatusCode::PAYLOAD_TOO_LARGE, "invalid metainfo size"),
         };
-        match tokio::time::timeout(Duration::from_secs(30), s.core.add_metainfo(bytes.to_vec()))
-            .await
-        {
+        let added = tokio::time::timeout(Duration::from_secs(30), async {
+            if seed {
+                s.core.add_metainfo_seeding(bytes.to_vec()).await
+            } else {
+                s.core.add_metainfo(bytes.to_vec()).await
+            }
+        })
+        .await;
+        match added {
             Ok(Ok(h)) => items.push(register(&s, h).await),
             Ok(Err(e)) => {
                 tracing::warn!(error = %e, "torrent metainfo rejected");
@@ -234,7 +251,7 @@ async fn torrents(State(s): State<Media>, Json(r): Json<Request>) -> Response {
             let Some(link) = r.link else {
                 return error(StatusCode::BAD_REQUEST, "link required");
             };
-            match add_link(&s, &link).await {
+            match add_link(&s, &link, r.seed).await {
                 Ok(h) => Json(register(&s, h).await).into_response(),
                 Err((code, msg)) => error(code, &msg),
             }
@@ -447,9 +464,21 @@ fn load_cookies_into_jar(
 /// Resolve an add/stream link into a registered torrent handle:
 /// magnet URI, policy-checked .torrent URL. Bare hashes are rejected
 /// explicitly (metadata resolution requires DHT, disabled in fetchd).
-async fn add_link(s: &Media, link: &str) -> Result<Arc<ManagedTorrent>, (StatusCode, String)> {
+async fn add_link(
+    s: &Media,
+    link: &str,
+    seed: bool,
+) -> Result<Arc<ManagedTorrent>, (StatusCode, String)> {
     if link.starts_with("magnet:?") {
-        return match tokio::time::timeout(Duration::from_secs(30), s.core.add_magnet(link)).await {
+        let added = tokio::time::timeout(Duration::from_secs(30), async {
+            if seed {
+                s.core.add_magnet_seeding(link).await
+            } else {
+                s.core.add_magnet(link).await
+            }
+        })
+        .await;
+        return match added {
             Ok(Ok(h)) => Ok(h),
             Ok(Err(e)) => {
                 tracing::warn!(error = %e, "torrent magnet rejected");
@@ -474,7 +503,15 @@ async fn add_link(s: &Media, link: &str) -> Result<Arc<ManagedTorrent>, (StatusC
         ));
     }
     let bytes = fetch_metainfo(link).await?;
-    match tokio::time::timeout(Duration::from_secs(30), s.core.add_metainfo(bytes)).await {
+    let added = tokio::time::timeout(Duration::from_secs(30), async {
+        if seed {
+            s.core.add_metainfo_seeding(bytes).await
+        } else {
+            s.core.add_metainfo(bytes).await
+        }
+    })
+    .await;
+    match added {
         Ok(Ok(h)) => Ok(h),
         Ok(Err(e)) => {
             tracing::warn!(error = %e, "torrent metainfo rejected");
@@ -625,7 +662,9 @@ async fn stream(
         // there is nothing to fetch -- report "not found", not "bad request".
         return StatusCode::NOT_FOUND.into_response();
     } else {
-        match add_link(&s, &link).await {
+        // Stream auto-add never uses seed mode; explicit seeding goes through
+        // /torrents add or /torrent/upload?seed=1.
+        match add_link(&s, &link, false).await {
             Ok(h) => {
                 let hash = h.info_hash().as_string();
                 register(&s, h).await;
@@ -2538,6 +2577,76 @@ mod play_ttfb_bench {
                 ttfbs[0],
                 ttfbs[ttfbs.len() - 1],
                 total_bytes
+            );
+            Ok::<(), anyhow::Error>(())
+        })
+        .await?
+    }
+}
+
+#[cfg(test)]
+mod seeding_acceptance {
+    //! Seeding pre-placed files: data already in the torrent root must be
+    //! hash-checked and served locally without any peers (dht is disabled).
+
+    use super::*;
+    use axum::body::Body;
+    use axum::body::to_bytes;
+    use axum::routing::get;
+    use sha2::{Digest, Sha256};
+    use tower::ServiceExt;
+
+    #[tokio::test(flavor = "multi_thread", worker_threads = 4)]
+    async fn seed_existing_files_serve_locally_without_peers() -> anyhow::Result<()> {
+        tokio::time::timeout(Duration::from_secs(120), async {
+            let original: Vec<u8> = (0..4096u32)
+                .flat_map(|i| Sha256::digest(i.to_le_bytes()))
+                .collect();
+            let meta = super::add_link_etag_acceptance::fixture(&original, 1024).await?;
+            let dir = tempfile::tempdir()?;
+            let root = dir.path().join("core");
+            std::fs::create_dir_all(&root)?;
+            // Pre-place the data file exactly as an owner would drop it.
+            std::fs::write(root.join("fixture.bin"), &original)?;
+            let core = Arc::new(TorrentCore::new(root).await?);
+            // Intended API: seed-mode add hash-checks existing files.
+            let h = core.add_metainfo_seeding(meta).await?;
+            let hash = h.info_hash().as_string();
+            for _ in 0..300 {
+                let st = h.stats();
+                if st.total_bytes > 0 && st.progress_bytes >= st.total_bytes {
+                    break;
+                }
+                tokio::time::sleep(Duration::from_millis(100)).await;
+            }
+            let st = h.stats();
+            anyhow::ensure!(
+                st.total_bytes > 0 && st.progress_bytes >= st.total_bytes,
+                "pre-placed data not recognized as complete: {} of {}",
+                st.progress_bytes,
+                st.total_bytes
+            );
+            let state = Media {
+                core: core.clone(),
+                entries: Arc::new(RwLock::new(HashMap::from([(hash.clone(), h.clone())]))),
+                activity: Default::default(),
+                ttl: None,
+                state_dir: None,
+            };
+            let app = Router::new()
+                .route("/play/{hash}/{id}", get(play))
+                .with_state(state);
+            let req = axum::http::Request::builder()
+                .method("GET")
+                .uri(format!("/play/{hash}/1"))
+                .body(Body::empty())?;
+            let resp = app.oneshot(req).await?;
+            assert_eq!(resp.status(), StatusCode::OK);
+            let body = to_bytes(resp.into_body(), usize::MAX).await?;
+            assert_eq!(
+                body.as_ref(),
+                &original[..],
+                "served bytes match pre-placed data"
             );
             Ok::<(), anyhow::Error>(())
         })

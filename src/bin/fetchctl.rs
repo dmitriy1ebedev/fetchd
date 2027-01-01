@@ -54,6 +54,12 @@ enum Command {
     /// Manage tracker account cookie sessions
     #[command(subcommand)]
     Accounts(AccountsCmd),
+    /// Seed a .torrent whose data is already placed in the torrent root
+    Seed {
+        /// .torrent file to register in seed mode
+        #[arg(long)]
+        file: PathBuf,
+    },
     /// Import a .torrent URL from an authenticated tracker site
     Import {
         /// Tracker site (rutracker|rutor|rustorka|nnmclub)
@@ -192,6 +198,27 @@ async fn main() -> Result<()> {
             }
         }
     }
+    if let Command::Seed { file } = a.command {
+        let bytes = std::fs::read(&file)
+            .with_context(|| format!("read torrent file {}", file.display()))?;
+        let name = file
+            .file_name()
+            .map(|n| n.to_string_lossy().to_string())
+            .unwrap_or_else(|| "torrent.bin".to_string());
+        let part = reqwest::multipart::Part::bytes(bytes).file_name(name);
+        let form = reqwest::multipart::Form::new().part("file", part);
+        let r = c
+            .post(format!("http://127.0.0.1:{port}/torrent/upload?seed=1"))
+            .bearer_auth(t.trim())
+            .multipart(form)
+            .send()
+            .await?;
+        let status = r.status();
+        let body: Value = r.json().await?;
+        println!("{}", serde_json::to_string_pretty(&body)?);
+        ensure!(status.is_success(), "request rejected: {status}");
+        return Ok(());
+    }
     if let Command::Import { site, url } = a.command {
         let r = c
             .post(format!("http://127.0.0.1:{port}/torrent/import"))
@@ -232,7 +259,10 @@ async fn main() -> Result<()> {
         Command::Cancel { id } => control(id, "cancel", None)?,
         Command::Retry { id } => control(id, "retry", None)?,
         Command::Priority { id, value } => control(id, "priority", Some(value))?,
-        Command::Wait { .. } | Command::Accounts(_) | Command::Import { .. } => unreachable!(),
+        Command::Wait { .. }
+        | Command::Accounts(_)
+        | Command::Seed { .. }
+        | Command::Import { .. } => unreachable!(),
     };
     let r = r.bearer_auth(t.trim()).send().await?;
     let status = r.status();

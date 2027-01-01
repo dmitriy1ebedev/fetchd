@@ -31,19 +31,34 @@ impl TorrentCore {
 
     pub async fn add_magnet(&self, magnet: &str) -> Result<Arc<ManagedTorrent>> {
         anyhow::ensure!(magnet.starts_with("magnet:?"), "expected magnet URI");
-        self.add(AddTorrent::Url(magnet.into())).await
+        self.add(AddTorrent::Url(magnet.into()), false).await
     }
 
     pub async fn add_metainfo(&self, data: Vec<u8>) -> Result<Arc<ManagedTorrent>> {
         anyhow::ensure!(data.len() <= 8 * 1024 * 1024, "metainfo too large");
-        self.add(AddTorrent::from_bytes(data)).await
+        self.add(AddTorrent::from_bytes(data), false).await
     }
 
-    async fn add(&self, source: AddTorrent<'_>) -> Result<Arc<ManagedTorrent>> {
+    /// Seed mode: hash-check files already present in the storage root and
+    /// seed them (librqbit `overwrite` semantics). Use only for owner-provided
+    /// torrent roots; mismatching files are re-downloaded.
+    pub async fn add_metainfo_seeding(&self, data: Vec<u8>) -> Result<Arc<ManagedTorrent>> {
+        anyhow::ensure!(data.len() <= 8 * 1024 * 1024, "metainfo too large");
+        self.add(AddTorrent::from_bytes(data), true).await
+    }
+
+    /// Magnet variant of seed mode.
+    pub async fn add_magnet_seeding(&self, magnet: &str) -> Result<Arc<ManagedTorrent>> {
+        anyhow::ensure!(magnet.starts_with("magnet:?"), "expected magnet URI");
+        self.add(AddTorrent::Url(magnet.into()), true).await
+    }
+
+    async fn add(&self, source: AddTorrent<'_>, overwrite: bool) -> Result<Arc<ManagedTorrent>> {
         self.session
             .add_torrent(
                 source,
                 Some(AddTorrentOptions {
+                    overwrite,
                     #[cfg(test)]
                     initial_peers: Some(self.initial_test_peers.clone()),
                     ..Default::default()
