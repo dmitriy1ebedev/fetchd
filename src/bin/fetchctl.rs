@@ -51,6 +51,18 @@ enum Command {
     Retry { id: String },
     /// Set job priority (-100..100)
     Priority { id: String, value: i64 },
+    /// Manage tracker account cookie sessions
+    #[command(subcommand)]
+    Accounts(AccountsCmd),
+    /// Import a .torrent URL from an authenticated tracker site
+    Import {
+        /// Tracker site (rutracker|rutor|rustorka|nnmclub)
+        #[arg(long)]
+        site: String,
+        /// .torrent URL on the site
+        #[arg(long)]
+        url: String,
+    },
     /// Poll job until terminal state (COMPLETED/FAILED/CANCELLED)
     Wait {
         id: String,
@@ -60,6 +72,28 @@ enum Command {
         /// Timeout in seconds (0 = no timeout)
         #[arg(long, default_value_t = 0)]
         timeout_secs: u64,
+    },
+}
+
+#[derive(Subcommand)]
+enum AccountsCmd {
+    /// Install a cookie file (exported from a logged-in browser session)
+    Install {
+        /// Tracker site (rutracker|rutor|rustorka|nnmclub)
+        #[arg(long)]
+        site: String,
+        /// Netscape-format cookie file to install
+        #[arg(long)]
+        file: PathBuf,
+        /// Daemon state dir (must match the running daemon)
+        #[arg(long)]
+        state_dir: PathBuf,
+    },
+    /// List sites with an installed, validated cookie session
+    List {
+        /// Daemon state dir (must match the running daemon)
+        #[arg(long)]
+        state_dir: PathBuf,
     },
 }
 
@@ -139,6 +173,39 @@ async fn main() -> Result<()> {
         }
     }
 
+    // Tracker account commands operate on the local state dir / torrent API.
+    if let Command::Accounts(cmd) = a.command {
+        match cmd {
+            AccountsCmd::Install {
+                site,
+                file,
+                state_dir,
+            } => {
+                fetchd_core::tracker_accounts::install_cookie_file(&state_dir, &site, &file)?;
+                println!("installed tracker account: {site}");
+                return Ok(());
+            }
+            AccountsCmd::List { state_dir } => {
+                let sites = fetchd_core::tracker_accounts::installed_sites(&state_dir);
+                println!("{}", serde_json::to_string_pretty(&sites)?);
+                return Ok(());
+            }
+        }
+    }
+    if let Command::Import { site, url } = a.command {
+        let r = c
+            .post(format!("http://127.0.0.1:{port}/torrent/import"))
+            .bearer_auth(t.trim())
+            .json(&json!({"site":site,"url":url}))
+            .send()
+            .await?;
+        let status = r.status();
+        let body: Value = r.json().await?;
+        println!("{}", serde_json::to_string_pretty(&body)?);
+        ensure!(status.is_success(), "request rejected: {status}");
+        return Ok(());
+    }
+
     let control = |id: String, action: &str, p: Option<i64>| -> Result<reqwest::RequestBuilder> {
         uuid::Uuid::parse_str(&id)?;
         Ok(c.post(format!("{b}/jobs/{id}/control"))
@@ -165,7 +232,7 @@ async fn main() -> Result<()> {
         Command::Cancel { id } => control(id, "cancel", None)?,
         Command::Retry { id } => control(id, "retry", None)?,
         Command::Priority { id, value } => control(id, "priority", Some(value))?,
-        Command::Wait { .. } => unreachable!(),
+        Command::Wait { .. } | Command::Accounts(_) | Command::Import { .. } => unreachable!(),
     };
     let r = r.bearer_auth(t.trim()).send().await?;
     let status = r.status();

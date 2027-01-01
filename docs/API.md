@@ -13,6 +13,9 @@ Status: implemented; experimental daemon.
 - `fetchctl wait <id> [--poll-ms 1000] [--timeout-secs 0]` polls until `COMPLETED`/`FAILED`/`CANCELLED`; exits non-zero on failure/timeout.
 - Validation failures return `{"error":"invalid job","reason":"..."}` with an actionable reason; job responses include `retry_at` (Unix deadline for `RETRY_WAIT`, `null` otherwise).
 - Every API route, including the optional TorrServer-compatible torrent/media routes, requires the same bearer token and enforces a Host/Origin allowlist (`localhost`, `127.0.0.1`, `::1` by default; extend via `FETCHD_ALLOWED_HOSTS`). Non-loopback binding is refused without `FETCHD_ALLOW_LAN=1`; authentication still applies.
+- Torrent routes (experimental, `--experimental --torrent-root`): `POST /torrents` (`list`/`get`/`add`/`rem`/`accounts`), `POST /torrent/upload`, `POST /torrent/import`, `GET /play/{hash}/{id}`, `GET /stream`, `GET /stream/{fname}`. ETag on `/play`; idle TTL eviction (`FETCHD_TORRENT_IDLE_TTL_SECS`, default 1800) with active-stream tracking.
+- `POST /torrent/import {"site","url"}` fetches a `.torrent` from an allowlisted tracker site (rutracker, rutor, rustorka, nnmclub) using the owner's installed cookie session (see docs/tracker-accounts.md). Cookies are attached only for the exact requested host; the SSRF source policy applies unchanged. Missing daemon state dir or account returns 404/501.
+- CLI: `fetchctl accounts install --site <s> --file <cookies> --state-dir <d>`, `fetchctl accounts list --state-dir <d>`, `fetchctl import --site <s> --url <u>`.
 - No arbitrary filesystem access, token disclosure or unrestricted remote URL access.
 - Isolated integration tests before production installation.
 - Production publication fencing, shutdown bounds and retry policy remain acceptance gates.

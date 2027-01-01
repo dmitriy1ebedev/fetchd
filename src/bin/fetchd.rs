@@ -116,7 +116,11 @@ async fn main() -> Result<()> {
             );
             let core =
                 std::sync::Arc::new(fetchd_core::torrent::TorrentCore::new(canonical).await?);
-            routes = routes.merge(fetchd_core::torrent_http::router(core, token_hash));
+            routes = routes.merge(fetchd_core::torrent_http::router_with_state_dir(
+                core,
+                token_hash,
+                Some(cli.state_dir.clone()),
+            ));
         }
 
         let socket =

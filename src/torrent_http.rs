@@ -25,6 +25,9 @@ struct Media {
     activity: Arc<std::sync::Mutex<HashMap<String, (std::time::Instant, u32)>>>,
     /// Explicit idle TTL override (tests); None = read from the environment.
     ttl: Option<Duration>,
+    /// Daemon state dir for tracker account cookie files; None disables
+    /// authenticated tracker imports (docs/tracker-accounts.md).
+    state_dir: Option<std::path::PathBuf>,
 }
 
 async fn guard(State(hash): State<[u8; 32]>, r: HttpRequest, n: Next) -> Response {
@@ -41,6 +44,12 @@ struct Request {
     action: String,
     link: Option<String>,
     hash: Option<String>,
+    site: Option<String>,
+}
+#[derive(Deserialize)]
+struct ImportRequest {
+    site: String,
+    url: String,
 }
 fn error(code: StatusCode, msg: &str) -> Response {
     (code, Json(json!({"error":msg}))).into_response()
@@ -230,7 +239,50 @@ async fn torrents(State(s): State<Media>, Json(r): Json<Request>) -> Response {
                 Err((code, msg)) => error(code, &msg),
             }
         }
+        "accounts" => {
+            let Some(site) = r.site.as_deref() else {
+                return error(StatusCode::BAD_REQUEST, "site required");
+            };
+            match crate::tracker_accounts::site_hosts(site) {
+                None => error(StatusCode::NOT_FOUND, "unknown tracker site"),
+                Some(hosts) => Json(json!({"site":site,"hosts":hosts})).into_response(),
+            }
+        }
         _ => error(StatusCode::NOT_IMPLEMENTED, "action not implemented"),
+    }
+}
+
+/// Authenticated tracker import: fetch a .torrent URL from an allowlisted
+/// site using the owner's installed cookie session, then register it.
+/// Requires a daemon state dir; cookies never leave the fetch client.
+async fn torrent_import(State(s): State<Media>, Json(r): Json<ImportRequest>) -> Response {
+    let Some(state_dir) = s.state_dir.as_ref() else {
+        return error(StatusCode::NOT_IMPLEMENTED, "tracker accounts unavailable");
+    };
+    let Some(hosts) = crate::tracker_accounts::site_hosts(&r.site) else {
+        return error(StatusCode::NOT_FOUND, "unknown tracker site");
+    };
+    let cookie_path = match crate::tracker_accounts::cookie_path(state_dir, &r.site) {
+        Ok(p) => p,
+        Err(_) => return error(StatusCode::NOT_FOUND, "no tracker account installed"),
+    };
+    if crate::tracker_accounts::validate_cookie_file(&cookie_path).is_err() {
+        return error(StatusCode::NOT_FOUND, "no tracker account installed");
+    }
+    let bytes = match fetch_metainfo_with_auth(&r.url, Some(hosts), Some(&cookie_path)).await {
+        Ok(b) => b,
+        Err((code, msg)) => return error(code, &msg),
+    };
+    match tokio::time::timeout(Duration::from_secs(30), s.core.add_metainfo(bytes)).await {
+        Ok(Ok(h)) => Json(register(&s, h).await).into_response(),
+        Ok(Err(e)) => {
+            tracing::warn!(error = %e, "imported metainfo rejected");
+            error(StatusCode::BAD_REQUEST, "torrent rejected")
+        }
+        Err(_) => {
+            tracing::warn!("imported metainfo resolution timed out");
+            error(StatusCode::GATEWAY_TIMEOUT, "torrent resolution timeout")
+        }
     }
 }
 
@@ -252,22 +304,65 @@ fn is_bare_hash(link: &str) -> bool {
 /// validation, host allowlist, post-DNS address checks and re-validated
 /// redirects (credentials::apply_source_policy), hard 8 MiB cap.
 async fn fetch_metainfo(link: &str) -> Result<Vec<u8>, (StatusCode, String)> {
+    fetch_metainfo_with_auth(link, None, None).await
+}
+
+/// Fetch a .torrent URL. `allowed_hosts` (site allowlist) additionally
+/// restricts the URL host and enables cookie auth (see torrent_import).
+async fn fetch_metainfo_with_auth(
+    link: &str,
+    allowed_hosts: Option<&[&str]>,
+    cookie_path: Option<&std::path::Path>,
+) -> Result<Vec<u8>, (StatusCode, String)> {
     let forbidden = || (StatusCode::FORBIDDEN, "source not allowed".to_string());
     let u = crate::source::Source::Http(link.to_string())
         .resolve()
         .map_err(|_| (StatusCode::BAD_REQUEST, "invalid source URL".to_string()))?;
+    if let Some(hosts) = allowed_hosts {
+        let bare = u
+            .host_str()
+            .unwrap_or("")
+            .trim_end_matches('.')
+            .to_ascii_lowercase();
+        if !hosts.contains(&bare.as_str()) {
+            return Err(forbidden());
+        }
+    }
     if !crate::api::allowed_source(link, trusted_agent_mode()) {
         return Err(forbidden());
     }
-    let client = crate::credentials::apply_source_policy(reqwest::Client::builder())
-        .timeout(Duration::from_secs(30))
-        .build()
-        .map_err(|_| {
+    let mut builder = crate::credentials::apply_source_policy(reqwest::Client::builder())
+        .timeout(Duration::from_secs(30));
+    if let Some(cookie_path) = cookie_path {
+        // Cookie auth for tracker imports (docs/tracker-accounts.md).
+        // Cookies are only attached by reqwest's cookie jar for the exact
+        // requested host; the SSRF policy still applies to every hop.
+        if let Some(hosts) = allowed_hosts {
+            let bare = u
+                .host_str()
+                .unwrap_or("")
+                .trim_end_matches('.')
+                .to_ascii_lowercase();
+            if !hosts.contains(&bare.as_str()) {
+                return Err(forbidden());
+            }
+        }
+        builder = builder.user_agent(concat!("fetchd/", env!("CARGO_PKG_VERSION")));
+        let jar = reqwest::cookie::Jar::default();
+        load_cookies_into_jar(&jar, cookie_path, &u).map_err(|_| {
             (
-                StatusCode::INTERNAL_SERVER_ERROR,
-                "client error".to_string(),
+                StatusCode::BAD_GATEWAY,
+                "tracker session cookies invalid".to_string(),
             )
         })?;
+        builder = builder.cookie_provider(std::sync::Arc::new(jar));
+    }
+    let client = builder.build().map_err(|_| {
+        (
+            StatusCode::INTERNAL_SERVER_ERROR,
+            "client error".to_string(),
+        )
+    })?;
     let resp = client.get(u).send().await.map_err(|_| {
         (
             StatusCode::SERVICE_UNAVAILABLE,
@@ -310,6 +405,43 @@ async fn fetch_metainfo(link: &str) -> Result<Vec<u8>, (StatusCode, String)> {
         return Err((StatusCode::BAD_REQUEST, "empty metainfo".to_string()));
     }
     Ok(bytes)
+}
+
+/// Load Netscape cookie lines into a jar for the request URL host only.
+/// Cookie values are never logged.
+fn load_cookies_into_jar(
+    jar: &reqwest::cookie::Jar,
+    path: &std::path::Path,
+    url: &reqwest::Url,
+) -> Result<(), String> {
+    let Some(host) = url.host_str() else {
+        return Err("invalid url".into());
+    };
+    let text = std::fs::read_to_string(path).map_err(|_| "cookie file unreadable")?;
+    let domain = format!(".{}", host.trim_end_matches('.'));
+    let mut loaded = 0usize;
+    for line in text.lines() {
+        let line = line.trim();
+        if line.is_empty() || line.starts_with('#') {
+            continue;
+        }
+        let f: Vec<&str> = line.split('\t').collect();
+        if f.len() < 7 {
+            continue;
+        }
+        let cookie_domain = f[0].trim_start_matches('.');
+        if cookie_domain != host && cookie_domain != domain.trim_start_matches('.') {
+            continue;
+        }
+        let value = f[6];
+        let cookie = format!("{}={}", f[5], value);
+        jar.add_cookie_str(&cookie, url);
+        loaded += 1;
+    }
+    if loaded == 0 {
+        return Err("no cookies for host".into());
+    }
+    Ok(())
 }
 
 /// Resolve an add/stream link into a registered torrent handle:
@@ -515,16 +647,27 @@ async fn stream(
     serve(s, hash, id, headers).await
 }
 pub fn router(core: Arc<TorrentCore>, token_hash: [u8; 32]) -> Router {
+    router_with_state_dir(core, token_hash, None)
+}
+
+/// Test/embedding constructor with an explicit daemon state dir.
+pub fn router_with_state_dir(
+    core: Arc<TorrentCore>,
+    token_hash: [u8; 32],
+    state_dir: Option<std::path::PathBuf>,
+) -> Router {
     let state = Media {
         core,
         entries: Default::default(),
         activity: Default::default(),
         ttl: None,
+        state_dir,
     };
     spawn_reaper(state.clone());
     Router::new()
         .route("/echo", get(|| async { "fetchd-experimental" }))
         .route("/torrents", post(torrents))
+        .route("/torrent/import", post(torrent_import))
         .route(
             "/torrent/upload",
             post(upload).layer(axum::extract::DefaultBodyLimit::max(9 * 1024 * 1024)),
@@ -651,6 +794,7 @@ mod native_acceptance {
                 entries: Arc::new(RwLock::new(HashMap::from([(hash.clone(), h.clone())]))),
                 activity: Default::default(),
                 ttl: None,
+                state_dir: None,
             };
             let app = Router::new()
                 .route("/play/{hash}/{id}", get(play))
@@ -716,7 +860,7 @@ mod add_link_etag_acceptance {
     use tower::ServiceExt;
 
     /// Deterministic fixture + independent bencode (SHA-1 pieces, like the wire protocol).
-    async fn fixture(original: &[u8], piece: usize) -> anyhow::Result<Vec<u8>> {
+    pub(super) async fn fixture(original: &[u8], piece: usize) -> anyhow::Result<Vec<u8>> {
         let mut hashes = Vec::new();
         for chunk in original.chunks(piece) {
             use std::io::Write;
@@ -778,6 +922,7 @@ mod add_link_etag_acceptance {
             entries: Default::default(),
             activity: Default::default(),
             ttl,
+            state_dir: None,
         }
     }
 
@@ -933,6 +1078,7 @@ mod add_link_etag_acceptance {
                 entries: Arc::new(RwLock::new(HashMap::from([(hash.clone(), h.clone())]))),
                 activity: Default::default(),
                 ttl: None,
+                state_dir: None,
             };
             let app = Router::new()
                 .route("/play/{hash}/{id}", get(play))
@@ -2076,5 +2222,196 @@ peer_opts: Some(librqbit::PeerConnectionOptions { max_request_window: Some(depth
         }
         server.stop().await;
         Ok(())
+    }
+}
+
+#[cfg(test)]
+mod tracker_import_acceptance {
+    //! Tracker account import: allowlist, cookie hardening, cookie auth flow.
+
+    use super::*;
+    use axum::body::Body;
+    use axum::http::StatusCode;
+    use axum::routing::post;
+    use sha2::{Digest, Sha256};
+    use tower::ServiceExt;
+
+    fn cookie_file(
+        dir: &std::path::Path,
+        site: &str,
+        host: &str,
+        value: &str,
+    ) -> std::path::PathBuf {
+        let path = dir.join("accounts").join(format!("{site}.cookies"));
+        std::fs::create_dir_all(path.parent().unwrap()).unwrap();
+        std::fs::write(
+            &path,
+            format!("# Netscape\n{host}\tFALSE\t/\tFALSE\t2147483647\tsession\t{value}\n"),
+        )
+        .unwrap();
+        #[cfg(unix)]
+        {
+            use std::os::unix::fs::PermissionsExt;
+            std::fs::set_permissions(&path, std::fs::Permissions::from_mode(0o600)).unwrap();
+        }
+        path
+    }
+
+    /// One-shot HTTP server that only answers 200 when the expected Cookie
+    /// header is present; otherwise 403.
+    async fn cookie_checked_server(
+        body: Vec<u8>,
+        expected_cookie: &str,
+    ) -> anyhow::Result<(std::net::SocketAddr, tokio::task::JoinHandle<()>)> {
+        let listener = tokio::net::TcpListener::bind("127.0.0.1:0").await?;
+        let addr = listener.local_addr()?;
+        let expected = expected_cookie.to_string();
+        let handle = tokio::spawn(async move {
+            if let Ok((mut sock, _)) = listener.accept().await {
+                use tokio::io::{AsyncReadExt, AsyncWriteExt};
+                let mut buf = vec![0u8; 4096];
+                let n = sock.read(&mut buf).await.unwrap_or(0);
+                let head = String::from_utf8_lossy(&buf[..n]).to_ascii_lowercase();
+                let ok = head.contains(&format!("cookie: {expected}"));
+                let (status, len) = if ok { (200, body.len()) } else { (403, 0) };
+                let resp = format!(
+                    "HTTP/1.1 {status} OK\r\ncontent-length: {len}\r\nconnection: close\r\n\r\n"
+                );
+                let _ = sock.write_all(resp.as_bytes()).await;
+                if status == 200 {
+                    let _ = sock.write_all(&body).await;
+                }
+                let _ = sock.shutdown().await;
+            }
+        });
+        Ok((addr, handle))
+    }
+
+    #[test]
+    fn load_cookies_into_jar_filters_by_host() {
+        let dir = tempfile::tempdir().unwrap();
+        let path = dir.path().join("cookies.txt");
+        std::fs::write(
+            &path,
+            "# comment\n             rutracker.org\tFALSE\t/\tFALSE\t2147483647\tbb_session\tabc123\n             evil.example\tFALSE\t/\tFALSE\t2147483647\tbb_session\twrong\n             badline\n",
+        )
+        .unwrap();
+        let jar = reqwest::cookie::Jar::default();
+        let url = reqwest::Url::parse("http://rutracker.org/forum/viewtopic.php?t=1").unwrap();
+        assert!(load_cookies_into_jar(&jar, &path, &url).is_ok());
+        let other = reqwest::Url::parse("http://other.example/x").unwrap();
+        assert!(
+            load_cookies_into_jar(&jar, &path, &other).is_err(),
+            "no cookies for host"
+        );
+        let missing = dir.path().join("nope.txt");
+        assert!(
+            load_cookies_into_jar(&jar, &missing, &url).is_err(),
+            "unreadable"
+        );
+    }
+
+    #[tokio::test]
+    async fn import_router_rejects_unknown_site_and_missing_account() {
+        let dir = tempfile::tempdir().unwrap();
+        let core = Arc::new(TorrentCore::new(dir.path().join("core")).await.unwrap());
+        let st = Media {
+            core,
+            entries: Default::default(),
+            activity: Default::default(),
+            ttl: None,
+            state_dir: Some(dir.path().to_path_buf()),
+        };
+        let app = Router::new()
+            .route("/torrent/import", post(torrent_import))
+            .with_state(st);
+        // No state dir -> 501.
+        let st_nodir = Media {
+            core: Arc::new(TorrentCore::new(dir.path().join("core2")).await.unwrap()),
+            entries: Default::default(),
+            activity: Default::default(),
+            ttl: None,
+            state_dir: None,
+        };
+        let app_nodir = Router::new()
+            .route("/torrent/import", post(torrent_import))
+            .with_state(st_nodir);
+        let req = |body: serde_json::Value| {
+            axum::http::Request::builder()
+                .method("POST")
+                .uri("/torrent/import")
+                .header("content-type", "application/json")
+                .body(Body::from(body.to_string()))
+                .unwrap()
+        };
+        let resp = app_nodir
+            .clone()
+            .oneshot(req(
+                serde_json::json!({"site":"rutracker","url":"http://x/y.torrent"}),
+            ))
+            .await
+            .unwrap();
+        assert_eq!(resp.status(), StatusCode::NOT_IMPLEMENTED);
+        let resp = app
+            .clone()
+            .oneshot(req(
+                serde_json::json!({"site":"evil","url":"http://x/y.torrent"}),
+            ))
+            .await
+            .unwrap();
+        assert_eq!(resp.status(), StatusCode::NOT_FOUND, "unknown site");
+        // Known site, no cookie installed -> 404.
+        let resp = app
+            .oneshot(req(
+                serde_json::json!({"site":"rutracker","url":"http://x/y.torrent"}),
+            ))
+            .await
+            .unwrap();
+        assert_eq!(resp.status(), StatusCode::NOT_FOUND, "missing account");
+    }
+
+    #[tokio::test(flavor = "multi_thread", worker_threads = 4)]
+    async fn import_fetch_sends_session_cookie_to_allowlisted_host() -> anyhow::Result<()> {
+        tokio::time::timeout(Duration::from_secs(60), async {
+            let original: Vec<u8> = (0..2048u32)
+                .flat_map(|i| Sha256::digest(i.to_le_bytes()))
+                .collect();
+            // Reuse the bencode fixture builder from the etag module.
+            let meta = super::add_link_etag_acceptance::fixture(&original, 1024).await?;
+            let dir = tempfile::tempdir()?;
+            let cookies = cookie_file(dir.path(), "rutracker", "127.0.0.1", "test42");
+            // Safety: tests run in one process and only touch fetchd env vars.
+            unsafe {
+                std::env::set_var("FETCHD_ALLOWED_SOURCE_HOSTS", "127.0.0.1");
+                std::env::remove_var("FETCHD_NETWORK_MODE");
+            }
+            let (addr, srv) = cookie_checked_server(meta.clone(), "session=test42").await?;
+            let hosts: &[&str] = &["127.0.0.1"];
+            // With cookies: 200 and metainfo returned.
+            let got = fetch_metainfo_with_auth(
+                &format!("http://{addr}/fixture.torrent"),
+                Some(hosts),
+                Some(&cookies),
+            )
+            .await;
+            srv.abort();
+            assert!(got.is_ok(), "cookie auth fetch failed: {:?}", got.err());
+            assert_eq!(got.unwrap(), meta, "metainfo bytes match");
+            // Host outside the allowlist is refused even with cookies.
+            let (addr2, srv2) = cookie_checked_server(meta.clone(), "session=test42").await?;
+            let hosts2: &[&str] = &["other.example"];
+            let err = fetch_metainfo_with_auth(
+                &format!("http://{addr2}/fixture.torrent"),
+                Some(hosts2),
+                Some(&cookies),
+            )
+            .await
+            .expect_err("foreign host must be refused");
+            srv2.abort();
+            assert_eq!(err.0, StatusCode::FORBIDDEN);
+            unsafe { std::env::remove_var("FETCHD_ALLOWED_SOURCE_HOSTS") };
+            Ok::<(), anyhow::Error>(())
+        })
+        .await?
     }
 }
