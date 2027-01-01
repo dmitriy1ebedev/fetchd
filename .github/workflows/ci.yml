@@ -23,14 +23,27 @@ jobs:
       - run: cargo +stable build --locked --release --bins
       - name: Runtime acceptance (daemon start + root probe)
         run: |
-          ./target/release/fetchd --experimental --state-dir "$RUNNER_TEMP/fetchd-linux-state" --root "$RUNNER_TEMP/fetchd-linux-root" --token-file "$RUNNER_TEMP/fetchd-linux-token" --port 8391 &
+          umask 077
+          mkdir -p "$RUNNER_TEMP/fetchd-linux-state" "$RUNNER_TEMP/fetchd-linux-root" "$RUNNER_TEMP/fetchd-linux-torrents"
+          chmod 700 "$RUNNER_TEMP/fetchd-linux-state" "$RUNNER_TEMP/fetchd-linux-torrents"
+          od -An -tx1 -N32 /dev/urandom | tr -d ' \n' > "$RUNNER_TEMP/fetchd-linux-token"
+          chmod 600 "$RUNNER_TEMP/fetchd-linux-token"
+          ./target/release/fetchd --experimental \
+            --state-dir "$RUNNER_TEMP/fetchd-linux-state" \
+            --root "$RUNNER_TEMP/fetchd-linux-root" \
+            --torrent-root "$RUNNER_TEMP/fetchd-linux-torrents" \
+            --token-file "$RUNNER_TEMP/fetchd-linux-token" \
+            --port 8391 &
           DAEMON_PID=$!
+          code=000
           for _ in $(seq 1 30); do
-            code=$(curl --noproxy '*' -s -o /dev/null -w '%{http_code}' "http://127.0.0.1:8391/" || true)
+            code=$(curl --noproxy '*' -s -o /dev/null -w '%{http_code}' \
+              -H "Authorization: Bearer $(cat "$RUNNER_TEMP/fetchd-linux-token")" \
+              "http://127.0.0.1:8391/" || true)
             [ "$code" = "200" ] && break
             sleep 1
           done
-          [ "$code" = "200" ] || { echo "daemon did not come up (code=$code)"; kill $DAEMON_PID; exit 1; }
           kill $DAEMON_PID
           wait $DAEMON_PID 2>/dev/null || true
+          [ "$code" = "200" ] || { echo "daemon root probe failed (code=$code)"; exit 1; }
           echo "linux runtime acceptance OK"
