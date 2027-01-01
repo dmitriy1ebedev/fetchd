@@ -32,6 +32,10 @@ struct Media {
     activity: Arc<std::sync::Mutex<HashMap<String, (std::time::Instant, u32)>>>,
     /// TorrServer-compatible display title overrides keyed by info hash.
     titles: Arc<std::sync::Mutex<HashMap<String, String>>>,
+    /// Magnets answered immediately (TorrServer parity): info hash known
+    /// from the magnet, metadata resolving in the background. `get` answers
+    /// these WITHOUT `file_stats` until resolution completes; Lampa polls.
+    pending: Arc<RwLock<HashMap<String, PendingInfo>>>,
     /// Explicit idle TTL override (tests); None = read from the environment.
     ttl: Option<Duration>,
     /// Daemon state dir for tracker account cookie files; None disables
@@ -156,6 +160,113 @@ where
             .map_err(|e| error(StatusCode::BAD_REQUEST, &format!("invalid JSON: {e}")))
     }
 }
+/// Magnet answered immediately; metadata resolution runs in the background
+/// (TorrServer parity: `add` returns `tor.Status()` right away, info is
+/// resolved in a goroutine; Lampa polls `get` until `file_stats` appears).
+#[derive(Clone)]
+struct PendingInfo {
+    title: Option<String>,
+    state: String,
+}
+
+/// Extract the v1 info hash (btih) from a magnet URI as lowercase hex.
+/// Magnets carry either 40 hex digits or 32 base32 chars; btmh (v2-only)
+/// magnets return None and stay on the legacy synchronous path.
+fn magnet_info_hash_hex(link: &str) -> Option<String> {
+    let (_, query) = link.split_once("magnet:?")?;
+    let mut btih: Option<&str> = None;
+    for pair in query.split('&') {
+        if let Some((k, v)) = pair.split_once('=')
+            && k.eq_ignore_ascii_case("xt")
+            && let Some((_, hash)) = v.split_once("urn:btih:")
+        {
+            btih = Some(hash);
+        }
+    }
+    let h = btih?.trim();
+    if h.len() == 40 && h.chars().all(|c| c.is_ascii_hexdigit()) {
+        return Some(h.to_ascii_lowercase());
+    }
+    if h.len() == 32
+        && h.chars()
+            .all(|c| c.is_ascii_uppercase() || ('2'..='7').contains(&c))
+    {
+        let mut val = 0u64;
+        let mut nbits = 0u32;
+        let mut bytes = Vec::with_capacity(20);
+        for c in h.chars() {
+            let v = if c.is_ascii_uppercase() {
+                c as u8 - b'A'
+            } else {
+                c as u8 - b'2' + 26
+            };
+            val = (val << 5) | v as u64;
+            nbits += 5;
+            if nbits >= 8 {
+                nbits -= 8;
+                bytes.push(((val >> nbits) & 0xff) as u8);
+            }
+        }
+        return Some(bytes.iter().map(|b| format!("{b:02x}")).collect());
+    }
+    None
+}
+
+/// Status JSON for a pending magnet. Deliberately WITHOUT `file_stats`:
+/// Lampa's play flow polls `get` until that key appears (45 x 2 s budget).
+fn pending_status(hash: &str, title: Option<&str>, state: &str) -> Value {
+    json!({
+        "hash": hash,
+        "name": "",
+        "title": title.unwrap_or(""),
+        "stat_string": state,
+        "download_speed": 0,
+        "upload_speed": 0,
+        "uploaded_bytes": 0,
+        "loaded_size": 0,
+        "torrent_size": 0
+    })
+}
+
+/// Resolve a magnet's metadata in the background and register the torrent
+/// when it lands. A drop/wipe/eviction that removed the pending entry before
+/// completion removes the orphan from the session instead.
+fn spawn_magnet_resolution(s: Media, hash: String, link: String, seed: bool) {
+    tokio::spawn(async move {
+        let added = tokio::time::timeout(Duration::from_secs(1800), async {
+            if seed {
+                s.core.add_magnet_seeding(&link).await
+            } else {
+                s.core.add_magnet(&link).await
+            }
+        })
+        .await;
+        match added {
+            Ok(Ok(h)) => match s.pending.write().await.remove(&hash) {
+                Some(pi) => {
+                    register(&s, h, pi.title.as_deref()).await;
+                }
+                None => {
+                    tracing::info!("magnet resolved after drop; removing orphan");
+                    let _ = s.core.remove(&h).await;
+                }
+            },
+            Ok(Err(e)) => {
+                tracing::warn!(error = %e, "magnet metadata failed");
+                if let Some(pi) = s.pending.write().await.get_mut(&hash) {
+                    pi.state = "failed".to_string();
+                }
+            }
+            Err(_) => {
+                tracing::warn!("magnet metadata resolution timed out");
+                if let Some(pi) = s.pending.write().await.get_mut(&hash) {
+                    pi.state = "failed".to_string();
+                }
+            }
+        }
+    });
+}
+
 fn status(h: &ManagedTorrent, title: Option<&str>) -> Value {
     let s = h.stats();
     let download_speed = s
@@ -228,7 +339,9 @@ async fn reap_idle(s: &Media) -> usize {
     };
     let mut evicted = 0;
     for hash in due {
-        if s.entries.write().await.remove(&hash).is_some() {
+        let gone = s.entries.write().await.remove(&hash).is_some()
+            || s.pending.write().await.remove(&hash).is_some();
+        if gone {
             s.activity
                 .lock()
                 .unwrap_or_else(|e| e.into_inner())
@@ -333,28 +446,35 @@ async fn torrents(State(s): State<Media>, CompatJson(r): CompatJson<Request>) ->
     match r.action.as_str() {
         "list" => {
             let titles = s.titles.lock().unwrap_or_else(|e| e.into_inner()).clone();
-            Json(
-                s.entries
-                    .read()
-                    .await
-                    .values()
-                    .map(|h| {
-                        let t = h.info_hash().as_string();
-                        status(h, titles.get(&t).map(String::as_str))
-                    })
-                    .collect::<Vec<_>>(),
-            )
-            .into_response()
+            let mut items: Vec<Value> = s
+                .entries
+                .read()
+                .await
+                .values()
+                .map(|h| {
+                    let t = h.info_hash().as_string();
+                    status(h, titles.get(&t).map(String::as_str))
+                })
+                .collect();
+            for (hash, pi) in s.pending.read().await.iter() {
+                items.push(pending_status(hash, pi.title.as_deref(), &pi.state));
+            }
+            Json(items).into_response()
         }
         "get" => {
             let titles = s.titles.lock().unwrap_or_else(|e| e.into_inner()).clone();
-            match s.entries.read().await.get(r.hash.as_deref().unwrap_or("")) {
-                Some(h) => {
-                    let key = h.info_hash().as_string();
-                    Json(status(h, titles.get(&key).map(String::as_str))).into_response()
-                }
-                None => StatusCode::NOT_FOUND.into_response(),
+            let hash = r.hash.as_deref().unwrap_or("");
+            if let Some(h) = s.entries.read().await.get(hash) {
+                let key = h.info_hash().as_string();
+                return Json(status(h, titles.get(&key).map(String::as_str))).into_response();
             }
+            // Pending magnet (TorrServer parity): answer the placeholder
+            // status; Lampa keeps polling for `file_stats`.
+            if let Some(pi) = s.pending.read().await.get(hash) {
+                touch_activity(&s, hash, 0);
+                return Json(pending_status(hash, pi.title.as_deref(), &pi.state)).into_response();
+            }
+            StatusCode::NOT_FOUND.into_response()
         }
         "set" => {
             let Some(hash) = r.hash.as_deref().filter(|h| !h.is_empty()) else {
@@ -364,7 +484,14 @@ async fn torrents(State(s): State<Media>, CompatJson(r): CompatJson<Request>) ->
                 return error(StatusCode::BAD_REQUEST, "title required");
             };
             if !s.entries.read().await.contains_key(hash) {
-                return error(StatusCode::NOT_FOUND, "unknown torrent");
+                let mut p = s.pending.write().await;
+                match p.get_mut(hash) {
+                    Some(pi) => {
+                        pi.title = Some(title.to_string());
+                        return StatusCode::OK.into_response();
+                    }
+                    None => return error(StatusCode::NOT_FOUND, "unknown torrent"),
+                }
             }
             s.titles
                 .lock()
@@ -377,6 +504,7 @@ async fn torrents(State(s): State<Media>, CompatJson(r): CompatJson<Request>) ->
             let removed = entries.len();
             entries.clear();
             drop(entries);
+            s.pending.write().await.clear();
             s.titles.lock().unwrap_or_else(|e| e.into_inner()).clear();
             s.activity.lock().unwrap_or_else(|e| e.into_inner()).clear();
             tracing::info!(removed, "all torrents wiped");
@@ -386,6 +514,11 @@ async fn torrents(State(s): State<Media>, CompatJson(r): CompatJson<Request>) ->
             let hash = r.hash.as_deref().unwrap_or("");
             let h = s.entries.read().await.get(hash).cloned();
             let Some(h) = h else {
+                // Pending magnet: dropping it cancels registration (the
+                // resolution task removes its orphan when it lands).
+                if s.pending.write().await.remove(hash).is_some() {
+                    return StatusCode::OK.into_response();
+                }
                 return StatusCode::NOT_FOUND.into_response();
             };
             match s.core.remove(&h).await {
@@ -400,6 +533,34 @@ async fn torrents(State(s): State<Media>, CompatJson(r): CompatJson<Request>) ->
             let Some(link) = r.link else {
                 return error(StatusCode::BAD_REQUEST, "link required");
             };
+            // TorrServer parity: magnets answer immediately with the info hash
+            // (Lampa's play flow needs `hash` right away and polls `get` for
+            // `file_stats`); metadata resolves in the background.
+            if let Some(hash) = magnet_info_hash_hex(&link) {
+                if let Some(h) = s.entries.read().await.get(&hash).cloned() {
+                    let titles = s.titles.lock().unwrap_or_else(|e| e.into_inner()).clone();
+                    return Json(status(&h, titles.get(&hash).map(String::as_str))).into_response();
+                }
+                let known = {
+                    let p = s.pending.read().await;
+                    p.get(&hash)
+                        .map(|pi| pending_status(&hash, pi.title.as_deref(), &pi.state))
+                };
+                if let Some(v) = known {
+                    return Json(v).into_response();
+                }
+                touch_activity(&s, &hash, 0);
+                s.pending.write().await.insert(
+                    hash.clone(),
+                    PendingInfo {
+                        title: r.title.clone(),
+                        state: "resolving".to_string(),
+                    },
+                );
+                spawn_magnet_resolution(s.clone(), hash.clone(), link.clone(), r.seed);
+                return Json(pending_status(&hash, r.title.as_deref(), "resolving"))
+                    .into_response();
+            }
             match add_link(&s, &link, r.seed).await {
                 Ok(h) => Json(register(&s, h, r.title.as_deref()).await).into_response(),
                 Err((code, msg)) => error(code, &msg),
@@ -1146,6 +1307,7 @@ pub fn router_with_state_dir(
     let state = Media {
         core,
         entries: Default::default(),
+        pending: Default::default(),
         activity: Default::default(),
         titles: Default::default(),
         ttl: None,
@@ -1302,6 +1464,7 @@ mod native_acceptance {
             let state = Media {
                 core,
                 entries: Arc::new(RwLock::new(HashMap::from([(hash.clone(), h.clone())]))),
+                pending: Default::default(),
                 activity: Default::default(),
                 titles: Default::default(),
                 ttl: None,
@@ -1445,6 +1608,7 @@ mod add_link_etag_acceptance {
         Media {
             core,
             entries: Default::default(),
+            pending: Default::default(),
             activity: Default::default(),
             titles: Default::default(),
             ttl,
@@ -1604,6 +1768,7 @@ mod add_link_etag_acceptance {
             let st = Media {
                 core,
                 entries: Arc::new(RwLock::new(HashMap::from([(hash.clone(), h.clone())]))),
+                pending: Default::default(),
                 activity: Default::default(),
                 titles: Default::default(),
                 ttl: None,
@@ -2849,6 +3014,7 @@ mod tracker_import_acceptance {
         let st = Media {
             core,
             entries: Default::default(),
+            pending: Default::default(),
             activity: Default::default(),
             titles: Default::default(),
             ttl: None,
@@ -2863,6 +3029,7 @@ mod tracker_import_acceptance {
         let st_nodir = Media {
             core: Arc::new(TorrentCore::new(dir.path().join("core2")).await.unwrap()),
             entries: Default::default(),
+            pending: Default::default(),
             activity: Default::default(),
             titles: Default::default(),
             ttl: None,
@@ -3025,6 +3192,7 @@ mod play_ttfb_bench {
             let state = Media {
                 core: Arc::new(core),
                 entries: Arc::new(RwLock::new(HashMap::from([(hash.clone(), h.clone())]))),
+                pending: Default::default(),
                 activity: Default::default(),
                 titles: Default::default(),
                 ttl: None,
@@ -3130,6 +3298,7 @@ mod seeding_acceptance {
             let state = Media {
                 core: core.clone(),
                 entries: Arc::new(RwLock::new(HashMap::from([(hash.clone(), h.clone())]))),
+                pending: Default::default(),
                 activity: Default::default(),
                 titles: Default::default(),
                 ttl: None,
@@ -3278,6 +3447,7 @@ mod multi_file_selection_acceptance {
             let state = Media {
                 core: core.clone(),
                 entries: Arc::new(RwLock::new(HashMap::from([(hash.clone(), h.clone())]))),
+                pending: Default::default(),
                 activity: Default::default(),
                 titles: Default::default(),
                 ttl: None,
@@ -3331,7 +3501,7 @@ mod torrserver_compat_acceptance {
     use sha2::{Digest, Sha256};
     use tower::ServiceExt;
 
-    async fn post_torrents(
+    pub(super) async fn post_torrents(
         app: &axum::Router,
         body: serde_json::Value,
     ) -> anyhow::Result<(StatusCode, Value)> {
@@ -3531,6 +3701,7 @@ mod lampa_compat_acceptance {
     //! TorrServer does. Legal synthetic data only.
 
     use super::add_link_etag_acceptance::{fixture, one_shot_http_server, state};
+    use super::torrserver_compat_acceptance::post_torrents;
     use super::*;
     use axum::body::to_bytes;
     use axum::routing::post;
@@ -3597,6 +3768,80 @@ mod lampa_compat_acceptance {
                 assert!(v.get("CacheSize").is_some(), "CacheSize required: {v}");
             }
         }
+        Ok(())
+    }
+
+    #[test]
+    fn magnet_info_hash_parses_hex_and_base32() {
+        // 40 hex digits pass through lowercased
+        assert_eq!(
+            magnet_info_hash_hex(
+                "magnet:?xt=urn:btih:ABCD1234ABCD1234ABCD1234ABCD1234ABCD1234&dn=x"
+            ),
+            Some("abcd1234abcd1234abcd1234abcd1234abcd1234".to_string())
+        );
+        // 32 base32 chars decode to the same info hash
+        assert_eq!(
+            magnet_info_hash_hex("magnet:?xt=urn:btih:AERUKZ4JVPG66AJDIVTYTK6N54ASGRLH&dn=x"),
+            Some("0123456789abcdef0123456789abcdef01234567".to_string())
+        );
+        // v2-only, missing, or malformed => None (legacy sync path)
+        assert_eq!(
+            magnet_info_hash_hex("magnet:?xt=urn:btmh:1220abcd&dn=x"),
+            None
+        );
+        assert_eq!(magnet_info_hash_hex("magnet:?dn=x"), None);
+        assert_eq!(magnet_info_hash_hex("magnet:?xt=urn:btih:zz"), None);
+        assert_eq!(magnet_info_hash_hex("https://example.com/a.torrent"), None);
+    }
+
+    /// TorrServer parity for magnet add (owner TV blocker, 2027-01-01):
+    /// Lampa's play flow (`interaction/torrent.js` hash()) expects `add` to
+    /// answer IMMEDIATELY with the info hash; metadata resolves in the
+    /// background and the client polls `get` for `file_stats` (45 x 2 s).
+    /// TorrServer answers `c.JSON(200, tor.Status())` right after AddTorrent
+    /// and resolves info in a goroutine. fetchd's synchronous 30 s wait made
+    /// cold-DHT magnets answer 504 and Lampa showed "не удалось получить hash".
+    #[tokio::test]
+    async fn magnet_add_returns_hash_immediately_and_polls_via_get() -> anyhow::Result<()> {
+        let client = tempfile::tempdir()?;
+        let core = Arc::new(TorrentCore::new(client.path().join("core")).await?);
+        let st = state(core);
+        let app = Router::new()
+            .route("/torrents", post(torrents))
+            .with_state(st.clone());
+        let hash = "ab".repeat(20);
+        let magnet =
+            format!("magnet:?xt=urn:btih:{hash}&dn=test&tr=udp%3A%2F%2Ftracker.example%3A1337");
+        // add must answer 200 with the hash right away (no 30 s blocking wait)
+        let (status, v) = tokio::time::timeout(
+            Duration::from_secs(5),
+            post_torrents(
+                &app,
+                json!({"action":"add","link":magnet,"title":"[LAMPA] test"}),
+            ),
+        )
+        .await
+        .map_err(|_| anyhow::anyhow!("add blocked instead of answering immediately"))??;
+        assert_eq!(status, StatusCode::OK, "magnet add must not block: {v}");
+        assert_eq!(v.get("hash").and_then(Value::as_str), Some(hash.as_str()));
+        assert!(
+            v.get("file_stats").is_none(),
+            "file_stats must stay absent until metadata resolves: {v}"
+        );
+        // get by hash answers the pending status (also without file_stats)
+        let (status, v) = post_torrents(&app, json!({"action":"get","hash":hash})).await?;
+        assert_eq!(status, StatusCode::OK);
+        assert_eq!(v.get("hash").and_then(Value::as_str), Some(hash.as_str()));
+        assert!(
+            v.get("file_stats").is_none(),
+            "pending must have no file_stats: {v}"
+        );
+        // drop removes the pending entry; subsequent get answers 404
+        let (status, _) = post_torrents(&app, json!({"action":"drop","hash":hash})).await?;
+        assert_eq!(status, StatusCode::OK);
+        let (status, _) = post_torrents(&app, json!({"action":"get","hash":hash})).await?;
+        assert_eq!(status, StatusCode::NOT_FOUND);
         Ok(())
     }
 
@@ -3869,6 +4114,7 @@ mod m3u_playlist_acceptance {
         let state = Media {
             core: core.clone(),
             entries: Arc::new(RwLock::new(HashMap::from([(hash.clone(), h)]))),
+            pending: Default::default(),
             activity: Default::default(),
             titles: Default::default(),
             ttl: None,
@@ -4051,6 +4297,7 @@ mod seek_aware_priority_acceptance {
             let state = Media {
                 core: core.clone(),
                 entries: Arc::new(RwLock::new(HashMap::from([(hash.clone(), h.clone())]))),
+                pending: Default::default(),
                 activity: Default::default(),
                 titles: Default::default(),
                 ttl: None,
@@ -4126,6 +4373,7 @@ mod seek_aware_priority_acceptance {
             let state = Media {
                 core: core.clone(),
                 entries: Arc::new(RwLock::new(HashMap::from([(hash.clone(), h.clone())]))),
+                pending: Default::default(),
                 activity: Default::default(),
                 titles: Default::default(),
                 ttl: None,
