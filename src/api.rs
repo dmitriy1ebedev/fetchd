@@ -373,10 +373,15 @@ async fn active_config(axum::Extension(runtime): axum::Extension<RuntimeConfig>)
     let requested = runtime.reload.borrow().as_ref().map(|(_, r)| r.clone());
     reply(
         StatusCode::OK,
-        json!({"schema_version":1,"active_revision":active,"requested_revision":requested,"pending":requested.as_ref().is_some_and(|r|r!=&active)}),
+        json!({"schema_version":1,"active_revision":active,"requested_revision":requested,
+            "pending":requested.as_ref().is_some_and(|r|r!=&active),
+            "apply_mode":crate::native_config::APPLY_MODE,
+            "apply_trigger":crate::native_config::APPLY_TRIGGER,
+            "apply_scope":crate::native_config::APPLY_SCOPE,
+            "restart_required":false}),
     )
 }
-async fn reload_config(axum::Extension(runtime): axum::Extension<RuntimeConfig>) -> Response {
+async fn reload_config(axum::Extension(mut runtime): axum::Extension<RuntimeConfig>) -> Response {
     let Some(path) = runtime.path else {
         return rejected();
     };
@@ -386,9 +391,27 @@ async fn reload_config(axum::Extension(runtime): axum::Extension<RuntimeConfig>)
             if runtime.reload.send(Some(update)).is_err() {
                 return rejected();
             }
+            // Confirm the scheduler actually adopted this revision before reporting success.
+            let applied = tokio::time::timeout(
+                std::time::Duration::from_secs(2),
+                runtime.active.wait_for(|active| active == &revision),
+            )
+            .await
+            .is_ok_and(|r| r.is_ok());
+            if !applied {
+                return reply(
+                    StatusCode::SERVICE_UNAVAILABLE,
+                    json!({"schema_version":1,"requested_revision":revision,"accepted":false,
+                        "active_revision":runtime.active.borrow().clone(),
+                        "error":"reload not applied by scheduler"}),
+                );
+            }
             reply(
                 StatusCode::ACCEPTED,
-                json!({"schema_version":1,"requested_revision":revision,"accepted":true}),
+                json!({"schema_version":1,"requested_revision":revision,"active_revision":revision,
+                    "accepted":true,"applied":true,
+                    "apply_mode":crate::native_config::APPLY_MODE,
+                    "apply_scope":crate::native_config::APPLY_SCOPE}),
             )
         }
         _ => reply(

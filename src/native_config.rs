@@ -10,6 +10,11 @@ use std::{
     path::Path,
 };
 
+pub const APPLY_MODE: &str = "hot_reload";
+pub const APPLY_TRIGGER: &str = "SIGHUP or POST /api/v1/config/reload";
+pub const APPLY_SCOPE: &str =
+    "new workers immediately; in-flight transfers keep started parameters";
+
 fn parent(p: &Path) -> Result<&Path> {
     ensure!(p.is_absolute(), "absolute path required");
     let d = p
@@ -72,7 +77,9 @@ pub fn schema() -> Value {
     "resources.adaptive":{"type":"boolean"},"resources.memory_guard":{"type":"boolean"},
     "resources.min_free_bytes":{"min":0},"resources.max_load_per_cpu":{"min":0.1,"max":4.0},
     "resources.growth_ticks":{"min":1,"max":120}},
-    "constraints":["concurrency * segment_parallel <= 64"],"apply_mode":"restart_required"})
+    "constraints":["concurrency * segment_parallel <= 64"],
+    "apply_mode":APPLY_MODE,"apply_trigger":APPLY_TRIGGER,"apply_scope":APPLY_SCOPE,
+    "restart_required":false})
 }
 pub fn set(p: &Path, key: &str, value: Value, expected: &str) -> Result<Value> {
     let d = parent(p)?;
@@ -127,7 +134,8 @@ pub fn set(p: &Path, key: &str, value: Value, expected: &str) -> Result<Value> {
     let durable = File::open(d).and_then(|f| f.sync_all()).is_ok();
     Ok(
         json!({"schema_version":1,"revision":rev(&data),"previous_revision":before,
-        "backup":backup.file_name().and_then(|n| n.to_str()).ok_or_else(|| anyhow::anyhow!("invalid backup name"))?,"durable":durable,"config":next,"apply_mode":"restart_required"}),
+        "backup":backup.file_name().and_then(|n| n.to_str()).ok_or_else(|| anyhow::anyhow!("invalid backup name"))?,"durable":durable,"config":next,"apply_mode":APPLY_MODE,"apply_trigger":APPLY_TRIGGER,"apply_scope":APPLY_SCOPE,
+        "restart_required":false}),
     )
 }
 
@@ -214,7 +222,8 @@ pub fn rollback(p: &Path, id: &str, expected: &str) -> Result<Value> {
     let durable = File::open(d).and_then(|f| f.sync_all()).is_ok();
     Ok(
         json!({"schema_version":1,"changed":true,"revision":after,"previous_revision":before,
-        "backup_id":tx,"durable":durable,"config":config,"apply_mode":"restart_required"}),
+        "backup_id":tx,"durable":durable,"config":config,"apply_mode":APPLY_MODE,"apply_trigger":APPLY_TRIGGER,"apply_scope":APPLY_SCOPE,
+        "restart_required":false}),
     )
 }
 pub fn load_runtime(path: &Path) -> Result<(DaemonConfig, String)> {
