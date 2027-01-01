@@ -1071,7 +1071,7 @@ mod add_link_etag_acceptance {
                 .unwrap();
             let hash = h.info_hash().as_string();
             let core = Arc::new(TorrentCore::new(client.path().join("unused-core")).await?);
-            let mut st = state_with_ttl(core, Some(Duration::from_secs(1)));
+            let st = state_with_ttl(core, Some(Duration::from_secs(1)));
             st.entries.write().await.insert(hash.clone(), h.clone());
             let app = Router::new()
                 .route("/play/{hash}/{id}", get(play))
@@ -1082,7 +1082,7 @@ mod add_link_etag_acceptance {
                 .body(Body::empty())?;
             // Consume the body like a client: the guard must be released once
             // the body is polled to completion, then reap can evict.
-            let mut body = app.oneshot(req).await?.into_body();
+            let body = app.oneshot(req).await?.into_body();
             let bytes = axum::body::to_bytes(body, 8192).await?;
             assert_eq!(bytes.len(), 1024);
             tokio::time::sleep(Duration::from_millis(1200)).await;
