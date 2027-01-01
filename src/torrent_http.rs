@@ -58,6 +58,50 @@ async fn guard(State(hash): State<[u8; 32]>, r: HttpRequest, n: Next) -> Respons
     }
     n.run(r).await
 }
+
+/// Access log for every HTTP request (path only, never query or credentials).
+async fn access_log(r: HttpRequest, n: Next) -> Response {
+    let method = r.method().clone();
+    let path = r.uri().path().to_string();
+    let started = std::time::Instant::now();
+    let response = n.run(r).await;
+    tracing::info!(
+        method = %method,
+        path = %path,
+        status = response.status().as_u16(),
+        elapsed_ms = started.elapsed().as_millis(),
+        "http request"
+    );
+    response
+}
+
+/// TorrServer-compatible speed-test endpoint: streams `size` MiB of zero
+/// bytes (Lampa's "test speed" button calls GET /download/300).
+async fn download(Path(size): Path<String>) -> Response {
+    let Ok(mb) = size.parse::<u64>() else {
+        return error(StatusCode::BAD_REQUEST, "invalid size");
+    };
+    if !(1..=2048).contains(&mb) {
+        return error(StatusCode::BAD_REQUEST, "size must be 1..=2048 MiB");
+    }
+    let total = mb * 1024 * 1024;
+    let stream = futures_util::stream::unfold(0_u64, move |pos| async move {
+        if pos >= total {
+            None
+        } else {
+            let n = (total - pos).min(1024 * 1024) as usize;
+            Some((
+                Ok::<Vec<u8>, std::convert::Infallible>(vec![0_u8; n]),
+                pos + n as u64,
+            ))
+        }
+    });
+    (
+        [(axum::http::header::CONTENT_TYPE, "application/octet-stream")],
+        Body::from_stream(stream),
+    )
+        .into_response()
+}
 #[derive(Deserialize)]
 struct Request {
     action: String,
@@ -1089,9 +1133,11 @@ pub fn router_with_state_dir(
             post(upload).layer(axum::extract::DefaultBodyLimit::max(9 * 1024 * 1024)),
         )
         .route("/play/{hash}/{id}", get(play))
+        .route("/download/{size}", get(download))
         .route("/stream", get(stream))
         .route("/stream/{*fname}", get(stream))
         .layer(middleware::from_fn_with_state(token_hash, guard))
+        .layer(middleware::from_fn(access_log))
         .with_state(state)
 }
 
@@ -3999,5 +4045,40 @@ mod seek_aware_priority_acceptance {
             Ok::<(), anyhow::Error>(())
         })
         .await?
+    }
+
+    // TorrServer-compatible speed-test endpoint (Lampa: GET /download/300).
+    #[tokio::test]
+    async fn download_streams_requested_size_as_octet_stream() {
+        let app = Router::new().route("/download/{size}", get(download));
+        let req = HttpRequest::builder()
+            .uri("/download/1")
+            .body(Body::empty())
+            .unwrap();
+        let resp = app.oneshot(req).await.unwrap();
+        assert_eq!(resp.status(), StatusCode::OK);
+        assert_eq!(
+            resp.headers()[axum::http::header::CONTENT_TYPE],
+            "application/octet-stream"
+        );
+        let body = to_bytes(resp.into_body(), 2 * 1024 * 1024).await.unwrap();
+        assert_eq!(body.len(), 1024 * 1024, "exactly 1 MiB of payload");
+    }
+
+    #[tokio::test]
+    async fn download_rejects_invalid_and_oversized_sizes() {
+        let app = Router::new().route("/download/{size}", get(download));
+        for size in ["abc", "0", "-5", "99999"] {
+            let req = HttpRequest::builder()
+                .uri(format!("/download/{size}"))
+                .body(Body::empty())
+                .unwrap();
+            let resp = app.clone().oneshot(req).await.unwrap();
+            assert_eq!(
+                resp.status(),
+                StatusCode::BAD_REQUEST,
+                "size {size} must be rejected"
+            );
+        }
     }
 }

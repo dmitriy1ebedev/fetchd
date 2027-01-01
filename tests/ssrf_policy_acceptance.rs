@@ -25,7 +25,11 @@ async fn source_client_dns_and_redirect_policy_blocks_internal_targets() {
     });
 
     let client = fetchd_core::credentials::apply_source_policy(
-        reqwest::Client::builder().timeout(Duration::from_secs(5)),
+        // Hermetic: never route through an ambient HTTP(S)_PROXY, otherwise the
+        // loopback target could be reached via the proxy instead of the DNS policy.
+        reqwest::Client::builder()
+            .timeout(Duration::from_secs(5))
+            .no_proxy(),
     )
     .build()
     .unwrap();
