@@ -74,28 +74,43 @@ async fn torrent_router_requires_bearer_and_loopback_host() {
         .unwrap();
     assert_eq!(wrong.status(), StatusCode::UNAUTHORIZED);
 
-    for (host, origin) in [
-        ("evil.example:8765", None),
-        ("127.0.0.1:8765", Some("http://evil.example")),
-    ] {
-        let r = app
-            .clone()
-            .oneshot(req(
-                Method::GET,
-                "/echo",
-                Some(TEST_TOKEN),
-                host,
-                origin,
-                "",
-            ))
-            .await
-            .unwrap();
-        assert_eq!(
-            r.status(),
-            StatusCode::FORBIDDEN,
-            "host/origin {host} {origin:?}"
-        );
-    }
+    // Foreign Host stays rejected: the Host allowlist is the DNS-rebinding
+    // defence and is unchanged.
+    let r = app
+        .clone()
+        .oneshot(req(
+            Method::GET,
+            "/echo",
+            Some(TEST_TOKEN),
+            "evil.example:8765",
+            None,
+            "",
+        ))
+        .await
+        .unwrap();
+    assert_eq!(r.status(), StatusCode::FORBIDDEN, "foreign host");
+
+    // A foreign Origin is NOT rejected on the TorrServer compatibility
+    // surface: Lampa on LG TV sends its own webview Origin on POSTs and
+    // TorrServer performs no Origin check at all (owner blocker 2027-01-01).
+    // The main API keeps its stricter Origin check (api tests).
+    let r = app
+        .clone()
+        .oneshot(req(
+            Method::GET,
+            "/echo",
+            Some(TEST_TOKEN),
+            "127.0.0.1:8765",
+            Some("http://evil.example"),
+            "",
+        ))
+        .await
+        .unwrap();
+    assert_eq!(
+        r.status(),
+        StatusCode::OK,
+        "foreign origin must be tolerated on the compat surface"
+    );
 
     let ok = app
         .clone()
@@ -123,6 +138,29 @@ async fn torrent_router_requires_bearer_and_loopback_host() {
         .await
         .unwrap();
     assert_eq!(list.status(), StatusCode::OK);
+}
+
+/// Minimal HTTP/1.1 GET over a raw TCP socket with a caller-chosen Host
+/// header. Returns the response status code. Used to test Host-header
+/// handling that HTTP clients (reqwest/curl) normalize away.
+fn raw_get_with_host(port: u16, host_header: &str, token: &str) -> StatusCode {
+    use std::io::{Read, Write};
+    use std::net::TcpStream;
+    let mut stream = TcpStream::connect(("127.0.0.1", port)).unwrap();
+    let req = format!(
+        "GET /echo HTTP/1.1\r\nHost: {host_header}\r\nAuthorization: Bearer {token}\r\nConnection: close\r\n\r\n"
+    );
+    stream.write_all(req.as_bytes()).unwrap();
+    let mut buf = [0u8; 256];
+    let n = stream.read(&mut buf).unwrap();
+    let head = String::from_utf8_lossy(&buf[..n]);
+    let code: u16 = head
+        .split_whitespace()
+        .nth(1)
+        .unwrap_or("0")
+        .parse()
+        .unwrap_or(0);
+    StatusCode::from_u16(code).unwrap()
 }
 
 struct Daemon(Child);
@@ -171,6 +209,10 @@ async fn daemon_merges_torrent_routes_behind_auth() {
             &port.to_string(),
         ])
         .env_remove(env)
+        // Hermeticity: other tests in this binary toggle FETCHD_ANONYMOUS in
+        // the shared process environment; the child inherits it and would
+        // silently skip the bearer check, making the 401 assertions vacuous.
+        .env("FETCHD_ANONYMOUS", "0")
         .stdout(Stdio::null())
         .stderr(Stdio::null())
         .spawn()
@@ -207,14 +249,12 @@ async fn daemon_merges_torrent_routes_behind_auth() {
         .await
         .unwrap();
     assert_eq!(r.status(), StatusCode::UNAUTHORIZED, "unauth /torrents");
-    let r = http
-        .get(format!("{base}/echo"))
-        .bearer_auth(TEST_TOKEN)
-        .header("host", "evil.example")
-        .send()
-        .await
-        .unwrap();
-    assert_eq!(r.status(), StatusCode::FORBIDDEN, "forged host");
+    // Forge the Host header over a raw TCP connection: reqwest/hyper
+    // regenerate the Host header from the URI and silently drop a manually
+    // set one, so a reqwest-based "forged host" request never actually
+    // forges anything (this assertion was vacuous before).
+    let forged = raw_get_with_host(port, "evil.example", TEST_TOKEN);
+    assert_eq!(forged, StatusCode::FORBIDDEN, "forged host");
     let r = http
         .get(format!("{base}/echo"))
         .bearer_auth(TEST_TOKEN)

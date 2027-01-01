@@ -99,6 +99,18 @@ fn host_matches(host: &str) -> bool {
     matches!(bare.as_str(), "localhost" | "127.0.0.1" | "::1") || extra.any(|v| v == bare)
 }
 
+/// Host-header-only variant of [`host_allowed`]. Used by the TorrServer
+/// compatibility router: TV clients (Lampa on LG webOS) send their own
+/// webview Origin on POSTs and TorrServer performs no Origin check at all.
+/// The Host allowlist remains the DNS-rebinding defence. The main API keeps
+/// its stricter Origin check.
+pub fn host_header_allowed(headers: &HeaderMap) -> bool {
+    match headers.get("host").and_then(|v| v.to_str().ok()) {
+        Some(host) => host_matches(host),
+        None => true,
+    }
+}
+
 pub fn host_allowed(headers: &HeaderMap) -> bool {
     if let Some(host) = headers.get("host").and_then(|v| v.to_str().ok())
         && !host_matches(host)

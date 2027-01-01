@@ -53,7 +53,12 @@ async fn guard(State(hash): State<[u8; 32]>, r: HttpRequest, n: Next) -> Respons
     if !api::bearer_valid(r.headers(), &hash) {
         return error(StatusCode::UNAUTHORIZED, "unauthorized");
     }
-    if !api::host_allowed(r.headers()) {
+    // TorrServer parity: the compatibility surface checks the Host header
+    // only. Lampa on LG TV sends its own webview Origin on every POST, and
+    // TorrServer performs no Origin check; rejecting on Origin broke the
+    // whole add/get flow from TV clients. The Host allowlist stays in force
+    // as the DNS-rebinding defence; the main API keeps its Origin check.
+    if !api::host_header_allowed(r.headers()) {
         return error(StatusCode::FORBIDDEN, "forbidden host");
     }
     n.run(r).await
@@ -3312,6 +3317,48 @@ mod torrserver_compat_acceptance {
             serde_json::from_slice(&raw)?
         };
         Ok((status, v))
+    }
+
+    #[tokio::test]
+    async fn compat_guard_ignores_origin_header_but_still_checks_host() -> anyhow::Result<()> {
+        let client = tempfile::tempdir()?;
+        let core = Arc::new(TorrentCore::new(client.path().join("origin-core")).await?);
+        let hash: [u8; 32] = Sha256::digest(b"origin-guard-token").into();
+        let bearer = "Bearer ".to_string() + "origin-guard-token";
+        let app = router(core, hash);
+
+        // Lampa on LG TV sends the app's own webview Origin on POSTs;
+        // TorrServer performs no Origin check at all, so the compatibility
+        // surface must not reject the request because of it.
+        let req = axum::http::Request::builder()
+            .method("POST")
+            .uri("/settings")
+            .header("authorization", bearer.clone())
+            .header("content-type", "application/json")
+            .header("origin", "http://tv-app.internal")
+            .body(Body::from(r#"{"action":"get"}"#))?;
+        let resp = app.clone().oneshot(req).await?;
+        assert_eq!(
+            resp.status(),
+            StatusCode::OK,
+            "foreign Origin must not be rejected on the compat surface"
+        );
+
+        // The Host allowlist stays in force: DNS-rebinding defence.
+        let req = axum::http::Request::builder()
+            .method("POST")
+            .uri("/settings")
+            .header("authorization", bearer)
+            .header("content-type", "application/json")
+            .header(axum::http::header::HOST, "rebound.example")
+            .body(Body::from(r#"{"action":"get"}"#))?;
+        let resp = app.oneshot(req).await?;
+        assert_eq!(
+            resp.status(),
+            StatusCode::FORBIDDEN,
+            "foreign Host must stay rejected"
+        );
+        Ok(())
     }
 
     #[tokio::test]
