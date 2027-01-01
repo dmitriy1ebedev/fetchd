@@ -1,4 +1,4 @@
-name: macOS
+name: CI
 on: [push, pull_request]
 permissions:
   contents: read
@@ -12,3 +12,25 @@ jobs:
       - run: cargo +stable clippy --locked --all-targets -- -D warnings
       - run: cargo +stable test --locked --all-targets
       - run: cargo +stable build --locked --release --bins
+  linux:
+    runs-on: ubuntu-latest
+    steps:
+      - uses: actions/checkout@v4
+      - run: rustup toolchain install stable --profile minimal --component rustfmt,clippy
+      - run: cargo +stable fmt --check
+      - run: cargo +stable clippy --locked --all-targets -- -D warnings
+      - run: cargo +stable test --locked --all-targets
+      - run: cargo +stable build --locked --release --bins
+      - name: Runtime acceptance (daemon start + root probe)
+        run: |
+          ./target/release/fetchd --experimental --state-dir "$RUNNER_TEMP/fetchd-linux-state" --root "$RUNNER_TEMP/fetchd-linux-root" --token-file "$RUNNER_TEMP/fetchd-linux-token" --port 8391 &
+          DAEMON_PID=$!
+          for _ in $(seq 1 30); do
+            code=$(curl --noproxy '*' -s -o /dev/null -w '%{http_code}' "http://127.0.0.1:8391/" || true)
+            [ "$code" = "200" ] && break
+            sleep 1
+          done
+          [ "$code" = "200" ] || { echo "daemon did not come up (code=$code)"; kill $DAEMON_PID; exit 1; }
+          kill $DAEMON_PID
+          wait $DAEMON_PID 2>/dev/null || true
+          echo "linux runtime acceptance OK"
