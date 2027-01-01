@@ -16,6 +16,14 @@ use tokio::{
     io::{AsyncReadExt, AsyncSeekExt},
     sync::RwLock,
 };
+
+/// TorrServer-compatible `POST /viewed` entry (resume playback position).
+#[derive(Clone, Debug, Deserialize, serde::Serialize)]
+struct ViewedEntry {
+    hash: String,
+    file_index: i64,
+    timecode: f64,
+}
 #[derive(Clone)]
 struct Media {
     core: Arc<TorrentCore>,
@@ -30,6 +38,10 @@ struct Media {
     /// Daemon state dir for tracker account cookie files; None disables
     /// authenticated tracker imports (docs/tracker-accounts.md).
     state_dir: Option<std::path::PathBuf>,
+    /// Resume positions (TorrServer `/viewed`); persisted to
+    /// `<state_dir>/viewed.json` when a state dir exists.
+    viewed: Arc<tokio::sync::Mutex<Vec<ViewedEntry>>>,
+    viewed_path: Option<std::path::PathBuf>,
 }
 
 /// Compatibility root probe: Lampa/TorrServer clients check the server
@@ -740,12 +752,134 @@ async fn stream(
             None => StatusCode::NOT_FOUND.into_response(),
         };
     }
-    if !q.contains_key("play") {
+    // TorrServer/Lampa send `play` or `preload`; both start the stream.
+    if !q.contains_key("play") && !q.contains_key("preload") {
         return StatusCode::NOT_IMPLEMENTED.into_response();
     }
     let id = q.get("index").and_then(|v| v.parse().ok()).unwrap_or(1);
     serve(s, hash, id, headers).await
 }
+
+#[derive(Deserialize)]
+struct SettingsRequest {
+    #[serde(default)]
+    action: String,
+}
+
+/// TorrServer-compatible `POST /settings`. Lampa's connection check
+/// (`Torserver.connected`) fails with "TorrServer не запущен" unless the
+/// reply defines `CacheSize`. The value is the nominal TorrServer default;
+/// fetchd has no configurable io-cache knob (documented deviation).
+async fn settings(Json(r): Json<SettingsRequest>) -> Response {
+    match r.action.as_str() {
+        "get" => Json(json!({
+            "CacheSize": 67_108_864_i64,
+            "CacheSizeMin": 8 * 1024 * 1024,
+            "ReadAhead": 16 * 1024 * 1024,
+        }))
+        .into_response(),
+        _ => error(StatusCode::BAD_REQUEST, "unsupported action"),
+    }
+}
+
+#[derive(Deserialize)]
+struct CacheRequest {
+    #[serde(default)]
+    action: String,
+    hash: Option<String>,
+}
+
+/// TorrServer-compatible `POST /cache`. The Lampa player info panel reads
+/// `Readers`/`Pieces` directly, so the reply always carries reader-safe
+/// empty containers; fetchd has no piece-cache layer to report on.
+async fn cache(State(s): State<Media>, Json(r): Json<CacheRequest>) -> Response {
+    if r.action != "get" {
+        return error(StatusCode::BAD_REQUEST, "unsupported action");
+    }
+    let Some(hash) = r.hash.filter(|h| !h.is_empty()) else {
+        return error(StatusCode::BAD_REQUEST, "hash is empty");
+    };
+    let titles = s.titles.lock().unwrap_or_else(|e| e.into_inner()).clone();
+    let Some(h) = s.entries.read().await.get(&hash).cloned() else {
+        return StatusCode::NOT_FOUND.into_response();
+    };
+    let st = status(&h, titles.get(&hash).map(String::as_str));
+    Json(json!({
+        "Hash": hash,
+        "Capacity": st["torrent_size"],
+        "Filled": st["loaded_size"],
+        "PiecesLength": 0,
+        "PiecesCount": 0,
+        "Torrent": st,
+        "Pieces": {},
+        "Readers": [],
+    }))
+    .into_response()
+}
+
+#[derive(Deserialize)]
+struct ViewedRequest {
+    #[serde(default)]
+    action: String,
+    hash: Option<String>,
+    file_index: Option<i64>,
+    timecode: Option<f64>,
+}
+
+fn persist_viewed(s: &Media, entries: &[ViewedEntry]) {
+    let Some(path) = s.viewed_path.clone() else {
+        return;
+    };
+    let owned: Vec<Value> = entries
+        .iter()
+        .map(|e| json!({"hash": e.hash, "file_index": e.file_index, "timecode": e.timecode}))
+        .collect();
+    if let Ok(text) = serde_json::to_string(&owned) {
+        let _ = std::fs::write(path, text);
+    }
+}
+
+/// TorrServer-compatible `POST /viewed` (set/list/rem): resume playback
+/// positions per torrent+file index.
+async fn viewed(State(s): State<Media>, Json(r): Json<ViewedRequest>) -> Response {
+    let filter_hash = r.hash.clone();
+    let mut guard = s.viewed.lock().await;
+    match r.action.as_str() {
+        "set" => {
+            let (Some(hash), Some(file_index)) = (r.hash, r.file_index) else {
+                return error(StatusCode::BAD_REQUEST, "hash and file_index required");
+            };
+            let timecode = r.timecode.unwrap_or(0.0);
+            match guard
+                .iter_mut()
+                .find(|e| e.hash == hash && e.file_index == file_index)
+            {
+                Some(e) => e.timecode = timecode,
+                None => guard.push(ViewedEntry {
+                    hash,
+                    file_index,
+                    timecode,
+                }),
+            }
+            persist_viewed(&s, &guard);
+        }
+        "rem" => {
+            if let Some(hash) = r.hash {
+                guard.retain(|e| e.hash != hash);
+                persist_viewed(&s, &guard);
+            }
+        }
+        "list" => {}
+        _ => return error(StatusCode::BAD_REQUEST, "unsupported action"),
+    }
+    let out: Vec<Value> = guard
+        .iter()
+        .filter(|e| filter_hash.as_ref().is_none_or(|h| &e.hash == h))
+        .map(|e| json!({"hash": e.hash, "file_index": e.file_index, "timecode": e.timecode}))
+        .collect();
+    Json(Value::Array(out)).into_response()
+}
+
 pub fn router(core: Arc<TorrentCore>, token_hash: [u8; 32]) -> Router {
     router_with_state_dir(core, token_hash, None)
 }
@@ -756,6 +890,8 @@ pub fn router_with_state_dir(
     token_hash: [u8; 32],
     state_dir: Option<std::path::PathBuf>,
 ) -> Router {
+    let viewed_path = state_dir.as_ref().map(|dir| dir.join("viewed.json"));
+    let viewed_store = Arc::new(tokio::sync::Mutex::new(load_viewed(state_dir.as_deref())));
     let state = Media {
         core,
         entries: Default::default(),
@@ -763,12 +899,17 @@ pub fn router_with_state_dir(
         titles: Default::default(),
         ttl: None,
         state_dir,
+        viewed: viewed_store,
+        viewed_path,
     };
     spawn_reaper(state.clone());
     Router::new()
         .route("/", get(root_status))
         .route("/echo", get(|| async { "fetchd-experimental" }))
         .route("/torrents", post(torrents))
+        .route("/settings", post(settings))
+        .route("/cache", post(cache))
+        .route("/viewed", post(viewed))
         .route("/torrent/import", post(torrent_import))
         .route(
             "/torrent/upload",
@@ -779,6 +920,17 @@ pub fn router_with_state_dir(
         .route("/stream/{*fname}", get(stream))
         .layer(middleware::from_fn_with_state(token_hash, guard))
         .with_state(state)
+}
+
+/// Load persisted resume positions; a missing/corrupt file simply starts empty.
+fn load_viewed(state_dir: Option<&std::path::Path>) -> Vec<ViewedEntry> {
+    let Some(path) = state_dir.map(|d| d.join("viewed.json")) else {
+        return Vec::new();
+    };
+    std::fs::read_to_string(path)
+        .ok()
+        .and_then(|text| serde_json::from_str::<Vec<ViewedEntry>>(&text).ok())
+        .unwrap_or_default()
 }
 
 /// Background sweep for idle torrents; tick adapts to the configured TTL.
@@ -898,6 +1050,8 @@ mod native_acceptance {
                 titles: Default::default(),
                 ttl: None,
                 state_dir: None,
+                viewed: Default::default(),
+                viewed_path: None,
             };
             let app = Router::new()
                 .route("/play/{hash}/{id}", get(play))
@@ -1039,6 +1193,8 @@ mod add_link_etag_acceptance {
             titles: Default::default(),
             ttl,
             state_dir: None,
+            viewed: Default::default(),
+            viewed_path: None,
         }
     }
 
@@ -1196,6 +1352,8 @@ mod add_link_etag_acceptance {
                 titles: Default::default(),
                 ttl: None,
                 state_dir: None,
+                viewed: Default::default(),
+                viewed_path: None,
             };
             let app = Router::new()
                 .route("/play/{hash}/{id}", get(play))
@@ -2439,6 +2597,8 @@ mod tracker_import_acceptance {
             titles: Default::default(),
             ttl: None,
             state_dir: Some(dir.path().to_path_buf()),
+            viewed: Default::default(),
+            viewed_path: None,
         };
         let app = Router::new()
             .route("/torrent/import", post(torrent_import))
@@ -2451,6 +2611,8 @@ mod tracker_import_acceptance {
             titles: Default::default(),
             ttl: None,
             state_dir: None,
+            viewed: Default::default(),
+            viewed_path: None,
         };
         let app_nodir = Router::new()
             .route("/torrent/import", post(torrent_import))
@@ -2611,6 +2773,8 @@ mod play_ttfb_bench {
                 titles: Default::default(),
                 ttl: None,
                 state_dir: None,
+                viewed: Default::default(),
+                viewed_path: None,
             };
             let app = Router::new()
                 .route("/play/{hash}/{id}", get(play))
@@ -2714,6 +2878,8 @@ mod seeding_acceptance {
                 titles: Default::default(),
                 ttl: None,
                 state_dir: None,
+                viewed: Default::default(),
+                viewed_path: None,
             };
             let app = Router::new()
                 .route("/play/{hash}/{id}", get(play))
@@ -2860,6 +3026,8 @@ mod multi_file_selection_acceptance {
                 titles: Default::default(),
                 ttl: None,
                 state_dir: None,
+                viewed: Default::default(),
+                viewed_path: None,
             };
             let app = || {
                 Router::new()
@@ -3053,5 +3221,186 @@ mod torrserver_compat_acceptance {
             Ok::<(), anyhow::Error>(())
         })
         .await?
+    }
+}
+
+#[cfg(test)]
+mod lampa_compat_acceptance {
+    //! Lampa client compatibility slice: `POST /settings` (the Lampa
+    //! connection check demands a `CacheSize` field), `POST /cache` (player
+    //! stats must not crash on missing Readers/Pieces), `POST /viewed`
+    //! (resume playback position) and `/stream` accepting `preload` like
+    //! TorrServer does. Legal synthetic data only.
+
+    use super::add_link_etag_acceptance::{fixture, one_shot_http_server, state};
+    use super::*;
+    use axum::body::to_bytes;
+    use axum::routing::post;
+    use sha2::{Digest, Sha256};
+    use tower::ServiceExt;
+
+    async fn post_json(
+        app: &axum::Router,
+        uri: &str,
+        body: serde_json::Value,
+    ) -> anyhow::Result<(StatusCode, Value)> {
+        let req = axum::http::Request::builder()
+            .method("POST")
+            .uri(uri)
+            .header("content-type", "application/json")
+            .body(axum::body::Body::from(body.to_string()))?;
+        let resp = app.clone().oneshot(req).await?;
+        let status = resp.status();
+        let raw = to_bytes(resp.into_body(), usize::MAX).await?;
+        let v = if raw.is_empty() {
+            Value::Null
+        } else {
+            serde_json::from_slice(&raw)?
+        };
+        Ok((status, v))
+    }
+
+    #[tokio::test]
+    async fn settings_get_reports_cache_size() -> anyhow::Result<()> {
+        let client = tempfile::tempdir()?;
+        let core = Arc::new(TorrentCore::new(client.path().join("core")).await?);
+        let st = state(core);
+        let app = Router::new()
+            .route("/settings", post(settings))
+            .with_state(st);
+        let (status, v) = post_json(&app, "/settings", json!({"action":"get"})).await?;
+        assert_eq!(status, StatusCode::OK);
+        assert!(
+            v.get("CacheSize").is_some(),
+            "Lampa connection check requires CacheSize: {v}"
+        );
+        Ok(())
+    }
+
+    #[tokio::test]
+    async fn settings_rejects_unknown_action() -> anyhow::Result<()> {
+        let client = tempfile::tempdir()?;
+        let core = Arc::new(TorrentCore::new(client.path().join("core")).await?);
+        let st = state(core);
+        let app = Router::new()
+            .route("/settings", post(settings))
+            .with_state(st);
+        let (status, _) = post_json(&app, "/settings", json!({"action":"frobnicate"})).await?;
+        assert_eq!(status, StatusCode::BAD_REQUEST);
+        Ok(())
+    }
+
+    #[tokio::test]
+    async fn cache_requires_hash_and_known_torrent() -> anyhow::Result<()> {
+        let data: Vec<u8> = (0..1024u32)
+            .flat_map(|i| Sha256::digest(i.to_le_bytes()))
+            .take(4096)
+            .collect();
+        let meta = fixture(&data, 1024).await?;
+        let client = tempfile::tempdir()?;
+        let core = Arc::new(TorrentCore::new(client.path().join("core")).await?);
+        let st = state(core);
+        let app = Router::new()
+            .route("/torrents", post(torrents))
+            .route("/cache", post(cache))
+            .with_state(st.clone());
+
+        let (addr, srv) = one_shot_http_server(meta.clone()).await?;
+        let (_, v) = post_json(
+            &app,
+            "/torrents",
+            json!({"action":"add","link":format!("http://{addr}/fixture.torrent")}),
+        )
+        .await?;
+        srv.abort();
+        let hash = v["hash"].as_str().expect("hash").to_string();
+
+        // unknown hash -> 404 (same convention as `get`).
+        let (status, _) = post_json(
+            &app,
+            "/cache",
+            json!({"action":"get","hash":"0".repeat(40)}),
+        )
+        .await?;
+        assert_eq!(status, StatusCode::NOT_FOUND);
+
+        // known hash -> reader-safe shape: Lampa reads Readers/Pieces directly.
+        let (status, v) = post_json(&app, "/cache", json!({"action":"get","hash":hash})).await?;
+        assert_eq!(status, StatusCode::OK);
+        assert!(v["Readers"].is_array(), "Readers must exist: {v}");
+        assert!(v["Pieces"].is_object(), "Pieces must exist: {v}");
+        assert!(v["Capacity"].is_number() && v["Filled"].is_number());
+        Ok(())
+    }
+
+    #[tokio::test]
+    async fn viewed_set_list_rem_roundtrip() -> anyhow::Result<()> {
+        let client = tempfile::tempdir()?;
+        let core = Arc::new(TorrentCore::new(client.path().join("core")).await?);
+        let st = state(core);
+        let app = Router::new().route("/viewed", post(viewed)).with_state(st);
+
+        let (status, _) = post_json(
+            &app,
+            "/viewed",
+            json!({"action":"set","hash":"ab","file_index":2,"timecode":61.5}),
+        )
+        .await?;
+        assert_eq!(status, StatusCode::OK);
+        let (status, v) = post_json(&app, "/viewed", json!({"action":"list","hash":"ab"})).await?;
+        assert_eq!(status, StatusCode::OK);
+        assert_eq!(v.as_array().map(|a| a.len()), Some(1), "list: {v}");
+        assert_eq!(v[0]["file_index"], 2);
+        assert!((v[0]["timecode"].as_f64().unwrap() - 61.5).abs() < 1e-9);
+
+        // other hash stays empty.
+        let (_, v) = post_json(&app, "/viewed", json!({"action":"list","hash":"zz"})).await?;
+        assert_eq!(v.as_array().map(|a| a.len()), Some(0));
+
+        // rem clears the entry.
+        let (status, _) = post_json(&app, "/viewed", json!({"action":"rem","hash":"ab"})).await?;
+        assert_eq!(status, StatusCode::OK);
+        let (_, v) = post_json(&app, "/viewed", json!({"action":"list","hash":"ab"})).await?;
+        assert_eq!(v.as_array().map(|a| a.len()), Some(0));
+        Ok(())
+    }
+
+    #[tokio::test]
+    async fn stream_preload_is_accepted() -> anyhow::Result<()> {
+        let data: Vec<u8> = (0..1024u32)
+            .flat_map(|i| Sha256::digest(i.to_le_bytes()))
+            .take(4096)
+            .collect();
+        let meta = fixture(&data, 1024).await?;
+        let client = tempfile::tempdir()?;
+        let core = Arc::new(TorrentCore::new(client.path().join("core")).await?);
+        let st = state(core);
+        let app = Router::new()
+            .route("/torrents", post(torrents))
+            .route("/stream", get(stream))
+            .with_state(st.clone());
+
+        let (addr, srv) = one_shot_http_server(meta.clone()).await?;
+        let (_, v) = post_json(
+            &app,
+            "/torrents",
+            json!({"action":"add","link":format!("http://{addr}/fixture.torrent")}),
+        )
+        .await?;
+        srv.abort();
+        let hash = v["hash"].as_str().expect("hash").to_string();
+
+        let req = axum::http::Request::builder()
+            .method("GET")
+            .uri(format!("/stream/fixture.bin?link={hash}&index=1&preload"))
+            .body(axum::body::Body::empty())?;
+        let resp = app.oneshot(req).await?;
+        let status = resp.status();
+        assert_ne!(
+            status,
+            StatusCode::NOT_IMPLEMENTED,
+            "preload must stream like play, got {status}"
+        );
+        Ok(())
     }
 }
