@@ -2415,3 +2415,132 @@ mod tracker_import_acceptance {
         .await?
     }
 }
+
+#[cfg(test)]
+mod play_ttfb_bench {
+    //! Ignored benchmark: time-to-first-byte for /play over a locally
+    //! seeded fixture. Run with `cargo test --release -- --ignored`.
+
+    use super::*;
+    use axum::body::Body;
+    use axum::routing::get;
+    use futures_util::StreamExt;
+    use librqbit::{AddTorrent, AddTorrentOptions, ListenerOptions, Session, SessionOptions};
+    use sha2::{Digest, Sha256};
+    use tower::ServiceExt;
+
+    #[ignore]
+    #[tokio::test(flavor = "multi_thread", worker_threads = 4)]
+    async fn play_ttfb_measurement() -> anyhow::Result<()> {
+        tokio::time::timeout(Duration::from_secs(300), async {
+            let seed = tempfile::tempdir()?;
+            let client = tempfile::tempdir()?;
+            let mut original = Vec::with_capacity(16 * 1024 * 1024);
+            for i in 0u64..524288 {
+                original.extend_from_slice(&Sha256::digest(i.to_le_bytes()));
+            }
+            std::fs::write(seed.path().join("fixture.bin"), &original)?;
+            let piece = 262144usize;
+            let meta = super::add_link_etag_acceptance::fixture(&original, piece).await?;
+            let server = Session::new_with_opts(
+                seed.path().into(),
+                SessionOptions {
+                    dht: None,
+                    persistence: None,
+                    listen: Some(ListenerOptions {
+                        listen_addr: "127.0.0.1:0".parse()?,
+                        ipv4_only: true,
+                        ..Default::default()
+                    }),
+                    ..Default::default()
+                },
+            )
+            .await?;
+            let sh = server
+                .add_torrent(
+                    AddTorrent::from_bytes(meta.clone()),
+                    Some(AddTorrentOptions {
+                        overwrite: true,
+                        ..Default::default()
+                    }),
+                )
+                .await?
+                .into_handle()
+                .unwrap();
+            sh.wait_until_completed().await?;
+            let peer = server.listen_addr().unwrap();
+            let mut core = TorrentCore::new(client.path().join("core")).await?;
+            core = core.with_test_peers(vec![peer]);
+            let h = core.add_metainfo(meta).await?;
+            let hash = h.info_hash().as_string();
+            for _ in 0..600 {
+                let st = h.stats();
+                if st.total_bytes > 0 && st.progress_bytes >= st.total_bytes {
+                    break;
+                }
+                tokio::time::sleep(Duration::from_millis(100)).await;
+            }
+            let st = h.stats();
+            anyhow::ensure!(
+                st.total_bytes > 0 && st.progress_bytes >= st.total_bytes,
+                "fixture not fully local"
+            );
+            let state = Media {
+                core: Arc::new(core),
+                entries: Arc::new(RwLock::new(HashMap::from([(hash.clone(), h.clone())]))),
+                activity: Default::default(),
+                ttl: None,
+                state_dir: None,
+            };
+            let app = Router::new()
+                .route("/play/{hash}/{id}", get(play))
+                .with_state(state);
+            let mut ttfbs = Vec::new();
+            let mut total_bytes = 0usize;
+            for run in 0..5 {
+                let req = axum::http::Request::builder()
+                    .method("GET")
+                    .uri(format!("/play/{hash}/1"))
+                    .header("range", "bytes=0-1048575")
+                    .body(Body::empty())?;
+                let started = std::time::Instant::now();
+                let resp = app.clone().oneshot(req).await?;
+                anyhow::ensure!(resp.status().is_success(), "play status {}", resp.status());
+                let mut body = resp.into_body().into_data_stream();
+                let first = body.next().await;
+                let ttfb = started.elapsed();
+                anyhow::ensure!(first.is_some(), "empty body");
+                let chunk = first.unwrap()?;
+                total_bytes += chunk.len();
+                // Drain the rest to measure full-range time too.
+                let mut rest = 0usize;
+                while let Some(c) = body.next().await {
+                    rest += c?.len();
+                }
+                let total = started.elapsed();
+                ttfbs.push(ttfb.as_secs_f64() * 1000.0);
+                println!(
+                    "TTFB_RUN run={} ttfb_ms={:.3} total_ms={:.3} first_chunk={} rest={}",
+                    run,
+                    ttfb.as_secs_f64() * 1000.0,
+                    total.as_secs_f64() * 1000.0,
+                    chunk.len(),
+                    rest
+                );
+                tokio::time::sleep(Duration::from_millis(200)).await;
+            }
+            ttfbs.sort_by(f64::total_cmp);
+            let median = ttfbs[ttfbs.len() / 2];
+            println!(
+                "TTFB_RESULT=PASS runs={} median_ms={:.3} min_ms={:.3} max_ms={:.3} bytes={}",
+                ttfbs.len(),
+                median,
+                ttfbs[0],
+                ttfbs[ttfbs.len() - 1],
+                total_bytes
+            );
+            Ok::<(), anyhow::Error>(())
+        })
+        .await?
+    }
+}
