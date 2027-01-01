@@ -23,6 +23,8 @@ struct Media {
     /// Per-entry liveness: last activity timestamp and number of in-flight
     /// response bodies. Drives idle eviction (see reap_idle).
     activity: Arc<std::sync::Mutex<HashMap<String, (std::time::Instant, u32)>>>,
+    /// TorrServer-compatible display title overrides keyed by info hash.
+    titles: Arc<std::sync::Mutex<HashMap<String, String>>>,
     /// Explicit idle TTL override (tests); None = read from the environment.
     ttl: Option<Duration>,
     /// Daemon state dir for tracker account cookie files; None disables
@@ -45,6 +47,8 @@ struct Request {
     link: Option<String>,
     hash: Option<String>,
     site: Option<String>,
+    /// TorrServer-compatible display title for `add`/`set`.
+    title: Option<String>,
     /// Seed mode: hash-check files already in the torrent root (owner-provided).
     #[serde(default)]
     seed: bool,
@@ -57,7 +61,7 @@ struct ImportRequest {
 fn error(code: StatusCode, msg: &str) -> Response {
     (code, Json(json!({"error":msg}))).into_response()
 }
-fn status(h: &ManagedTorrent) -> Value {
+fn status(h: &ManagedTorrent, title: Option<&str>) -> Value {
     let s = h.stats();
     let download_speed = s
         .live
@@ -71,11 +75,23 @@ fn status(h: &ManagedTorrent) -> Value {
         .unwrap_or_default();
 
     let files=h.with_metadata(|m|m.file_infos.iter().enumerate().map(|(i,f)|json!({"id":i+1,"path":f.relative_filename.to_string_lossy(),"length":f.len})).collect::<Vec<_>>()).unwrap_or_default();
-    json!({"hash":h.info_hash().as_string(),"name":h.name(),"title":h.name(),"stat_string":s.state.to_string(),"download_speed":download_speed,"upload_speed":upload_speed,"uploaded_bytes":s.uploaded_bytes,"loaded_size":s.progress_bytes,"torrent_size":s.total_bytes,"file_stats":files})
+    json!({"hash":h.info_hash().as_string(),"name":h.name(),"title":title.unwrap_or(h.name().as_deref().unwrap_or("")),"stat_string":s.state.to_string(),"download_speed":download_speed,"upload_speed":upload_speed,"uploaded_bytes":s.uploaded_bytes,"loaded_size":s.progress_bytes,"torrent_size":s.total_bytes,"file_stats":files})
 }
-async fn register(s: &Media, h: Arc<ManagedTorrent>) -> Value {
-    let v = status(&h);
+async fn register(s: &Media, h: Arc<ManagedTorrent>, title: Option<&str>) -> Value {
     let hash = h.info_hash().as_string();
+    if let Some(t) = title {
+        s.titles
+            .lock()
+            .unwrap_or_else(|e| e.into_inner())
+            .insert(hash.clone(), t.to_string());
+    }
+    let override_title = s
+        .titles
+        .lock()
+        .unwrap_or_else(|e| e.into_inner())
+        .get(&hash)
+        .cloned();
+    let v = status(&h, override_title.as_deref());
     touch_activity(s, &hash, 0);
     s.entries.write().await.insert(hash, h);
     v
@@ -201,7 +217,7 @@ async fn upload(
         })
         .await;
         match added {
-            Ok(Ok(h)) => items.push(register(&s, h).await),
+            Ok(Ok(h)) => items.push(register(&s, h, None).await),
             Ok(Err(e)) => {
                 tracing::warn!(error = %e, "torrent metainfo rejected");
                 return error(StatusCode::BAD_REQUEST, "torrent rejected");
@@ -220,20 +236,58 @@ async fn upload(
 }
 async fn torrents(State(s): State<Media>, Json(r): Json<Request>) -> Response {
     match r.action.as_str() {
-        "list" => Json(
-            s.entries
-                .read()
-                .await
-                .values()
-                .map(|h| status(h))
-                .collect::<Vec<_>>(),
-        )
-        .into_response(),
-        "get" => match s.entries.read().await.get(r.hash.as_deref().unwrap_or("")) {
-            Some(h) => Json(status(h)).into_response(),
-            None => StatusCode::NOT_FOUND.into_response(),
-        },
-        "rem" => {
+        "list" => {
+            let titles = s.titles.lock().unwrap_or_else(|e| e.into_inner()).clone();
+            Json(
+                s.entries
+                    .read()
+                    .await
+                    .values()
+                    .map(|h| {
+                        let t = h.info_hash().as_string();
+                        status(h, titles.get(&t).map(String::as_str))
+                    })
+                    .collect::<Vec<_>>(),
+            )
+            .into_response()
+        }
+        "get" => {
+            let titles = s.titles.lock().unwrap_or_else(|e| e.into_inner()).clone();
+            match s.entries.read().await.get(r.hash.as_deref().unwrap_or("")) {
+                Some(h) => {
+                    let key = h.info_hash().as_string();
+                    Json(status(h, titles.get(&key).map(String::as_str))).into_response()
+                }
+                None => StatusCode::NOT_FOUND.into_response(),
+            }
+        }
+        "set" => {
+            let Some(hash) = r.hash.as_deref().filter(|h| !h.is_empty()) else {
+                return error(StatusCode::BAD_REQUEST, "hash required");
+            };
+            let Some(title) = r.title.as_deref().filter(|t| !t.is_empty()) else {
+                return error(StatusCode::BAD_REQUEST, "title required");
+            };
+            if !s.entries.read().await.contains_key(hash) {
+                return error(StatusCode::NOT_FOUND, "unknown torrent");
+            }
+            s.titles
+                .lock()
+                .unwrap_or_else(|e| e.into_inner())
+                .insert(hash.to_string(), title.to_string());
+            StatusCode::OK.into_response()
+        }
+        "wipe" => {
+            let mut entries = s.entries.write().await;
+            let removed = entries.len();
+            entries.clear();
+            drop(entries);
+            s.titles.lock().unwrap_or_else(|e| e.into_inner()).clear();
+            s.activity.lock().unwrap_or_else(|e| e.into_inner()).clear();
+            tracing::info!(removed, "all torrents wiped");
+            StatusCode::OK.into_response()
+        }
+        "rem" | "drop" => {
             let hash = r.hash.as_deref().unwrap_or("");
             let h = s.entries.read().await.get(hash).cloned();
             let Some(h) = h else {
@@ -252,7 +306,7 @@ async fn torrents(State(s): State<Media>, Json(r): Json<Request>) -> Response {
                 return error(StatusCode::BAD_REQUEST, "link required");
             };
             match add_link(&s, &link, r.seed).await {
-                Ok(h) => Json(register(&s, h).await).into_response(),
+                Ok(h) => Json(register(&s, h, r.title.as_deref()).await).into_response(),
                 Err((code, msg)) => error(code, &msg),
             }
         }
@@ -291,7 +345,7 @@ async fn torrent_import(State(s): State<Media>, Json(r): Json<ImportRequest>) ->
         Err((code, msg)) => return error(code, &msg),
     };
     match tokio::time::timeout(Duration::from_secs(30), s.core.add_metainfo(bytes)).await {
-        Ok(Ok(h)) => Json(register(&s, h).await).into_response(),
+        Ok(Ok(h)) => Json(register(&s, h, None).await).into_response(),
         Ok(Err(e)) => {
             tracing::warn!(error = %e, "imported metainfo rejected");
             error(StatusCode::BAD_REQUEST, "torrent rejected")
@@ -667,15 +721,16 @@ async fn stream(
         match add_link(&s, &link, false).await {
             Ok(h) => {
                 let hash = h.info_hash().as_string();
-                register(&s, h).await;
+                register(&s, h, None).await;
                 hash
             }
             Err((code, msg)) => return error(code, &msg),
         }
     };
     if q.contains_key("stat") {
+        let titles = s.titles.lock().unwrap_or_else(|e| e.into_inner()).clone();
         return match s.entries.read().await.get(&hash) {
-            Some(h) => Json(status(h)).into_response(),
+            Some(h) => Json(status(h, titles.get(&hash).map(String::as_str))).into_response(),
             None => StatusCode::NOT_FOUND.into_response(),
         };
     }
@@ -699,6 +754,7 @@ pub fn router_with_state_dir(
         core,
         entries: Default::default(),
         activity: Default::default(),
+        titles: Default::default(),
         ttl: None,
         state_dir,
     };
@@ -832,6 +888,7 @@ mod native_acceptance {
                 core,
                 entries: Arc::new(RwLock::new(HashMap::from([(hash.clone(), h.clone())]))),
                 activity: Default::default(),
+                titles: Default::default(),
                 ttl: None,
                 state_dir: None,
             };
@@ -900,6 +957,16 @@ mod add_link_etag_acceptance {
 
     /// Deterministic fixture + independent bencode (SHA-1 pieces, like the wire protocol).
     pub(super) async fn fixture(original: &[u8], piece: usize) -> anyhow::Result<Vec<u8>> {
+        fixture_named(original, piece, "fixture.bin").await
+    }
+
+    /// Like [`fixture`], but with an explicit torrent/file name so distinct
+    /// fixtures do not collide on the same output filename in one core.
+    pub(super) async fn fixture_named(
+        original: &[u8],
+        piece: usize,
+        name: &str,
+    ) -> anyhow::Result<Vec<u8>> {
         let mut hashes = Vec::new();
         for chunk in original.chunks(piece) {
             use std::io::Write;
@@ -917,8 +984,10 @@ mod add_link_etag_acceptance {
             hashes.extend(result.stdout);
         }
         let mut meta = format!(
-            "d4:infod6:lengthi{}e4:name11:fixture.bin12:piece lengthi{}e6:pieces{}:",
+            "d4:infod6:lengthi{}e4:name{}:{}12:piece lengthi{}e6:pieces{}:",
             original.len(),
+            name.len(),
+            name,
             piece,
             hashes.len()
         )
@@ -929,7 +998,7 @@ mod add_link_etag_acceptance {
     }
 
     /// One-shot raw HTTP server delivering `body` to the first request.
-    async fn one_shot_http_server(
+    pub(super) async fn one_shot_http_server(
         body: Vec<u8>,
     ) -> anyhow::Result<(std::net::SocketAddr, tokio::task::JoinHandle<()>)> {
         let listener = tokio::net::TcpListener::bind("127.0.0.1:0").await?;
@@ -951,15 +1020,16 @@ mod add_link_etag_acceptance {
         Ok((addr, handle))
     }
 
-    fn state(core: Arc<TorrentCore>) -> Media {
+    pub(super) fn state(core: Arc<TorrentCore>) -> Media {
         state_with_ttl(core, None)
     }
 
-    fn state_with_ttl(core: Arc<TorrentCore>, ttl: Option<Duration>) -> Media {
+    pub(super) fn state_with_ttl(core: Arc<TorrentCore>, ttl: Option<Duration>) -> Media {
         Media {
             core,
             entries: Default::default(),
             activity: Default::default(),
+            titles: Default::default(),
             ttl,
             state_dir: None,
         }
@@ -1116,6 +1186,7 @@ mod add_link_etag_acceptance {
                 core,
                 entries: Arc::new(RwLock::new(HashMap::from([(hash.clone(), h.clone())]))),
                 activity: Default::default(),
+                titles: Default::default(),
                 ttl: None,
                 state_dir: None,
             };
@@ -1177,7 +1248,7 @@ mod add_link_etag_acceptance {
         let h = core.add_metainfo(meta).await?;
         let hash = h.info_hash().as_string();
         let st = state(core);
-        register(&st, h).await;
+        register(&st, h, None).await;
         assert!(
             st.entries.read().await.contains_key(&hash),
             "entry registered"
@@ -2358,6 +2429,7 @@ mod tracker_import_acceptance {
             core,
             entries: Default::default(),
             activity: Default::default(),
+            titles: Default::default(),
             ttl: None,
             state_dir: Some(dir.path().to_path_buf()),
         };
@@ -2369,6 +2441,7 @@ mod tracker_import_acceptance {
             core: Arc::new(TorrentCore::new(dir.path().join("core2")).await.unwrap()),
             entries: Default::default(),
             activity: Default::default(),
+            titles: Default::default(),
             ttl: None,
             state_dir: None,
         };
@@ -2528,6 +2601,7 @@ mod play_ttfb_bench {
                 core: Arc::new(core),
                 entries: Arc::new(RwLock::new(HashMap::from([(hash.clone(), h.clone())]))),
                 activity: Default::default(),
+                titles: Default::default(),
                 ttl: None,
                 state_dir: None,
             };
@@ -2630,6 +2704,7 @@ mod seeding_acceptance {
                 core: core.clone(),
                 entries: Arc::new(RwLock::new(HashMap::from([(hash.clone(), h.clone())]))),
                 activity: Default::default(),
+                titles: Default::default(),
                 ttl: None,
                 state_dir: None,
             };
@@ -2775,6 +2850,7 @@ mod multi_file_selection_acceptance {
                 core: core.clone(),
                 entries: Arc::new(RwLock::new(HashMap::from([(hash.clone(), h.clone())]))),
                 activity: Default::default(),
+                titles: Default::default(),
                 ttl: None,
                 state_dir: None,
             };
@@ -2805,6 +2881,138 @@ mod multi_file_selection_acceptance {
             let resp = app().oneshot(req).await?;
             assert_eq!(resp.status(), StatusCode::NOT_FOUND);
             let _ = state;
+            Ok::<(), anyhow::Error>(())
+        })
+        .await?
+    }
+}
+
+#[cfg(test)]
+mod torrserver_compat_acceptance {
+    //! TorrServer-compatible torrent management actions: `add` with `title`,
+    //! `set`, `drop`, `wipe` (owner roadmap slice). Legal synthetic data only.
+
+    use super::add_link_etag_acceptance::{fixture, fixture_named, one_shot_http_server, state};
+    use super::*;
+    use axum::body::Body;
+    use axum::body::to_bytes;
+    use axum::routing::post;
+    use sha2::{Digest, Sha256};
+    use tower::ServiceExt;
+
+    async fn post_torrents(
+        app: &axum::Router,
+        body: serde_json::Value,
+    ) -> anyhow::Result<(StatusCode, Value)> {
+        let req = axum::http::Request::builder()
+            .method("POST")
+            .uri("/torrents")
+            .header("content-type", "application/json")
+            .body(Body::from(body.to_string()))?;
+        let resp = app.clone().oneshot(req).await?;
+        let status = resp.status();
+        let raw = to_bytes(resp.into_body(), usize::MAX).await?;
+        let v = if raw.is_empty() {
+            Value::Null
+        } else {
+            serde_json::from_slice(&raw)?
+        };
+        Ok((status, v))
+    }
+
+    #[tokio::test(flavor = "multi_thread", worker_threads = 4)]
+    async fn torrents_actions_compat_lifecycle() -> anyhow::Result<()> {
+        tokio::time::timeout(Duration::from_secs(90), async {
+            // Test-only loopback allowlist, same mechanism as the other add
+            // acceptance tests. Safety: single test process, fetchd env vars.
+            unsafe {
+                std::env::set_var("FETCHD_ALLOWED_SOURCE_HOSTS", "127.0.0.1");
+                std::env::remove_var("FETCHD_NETWORK_MODE");
+            }
+            let data: Vec<u8> = (0..1024u32)
+                .flat_map(|i| Sha256::digest(i.to_le_bytes()))
+                .take(4096)
+                .collect();
+            let meta = fixture(&data, 1024).await?;
+            let client = tempfile::tempdir()?;
+            let core = Arc::new(TorrentCore::new(client.path().join("core")).await?);
+            let st = state(core);
+            let app = Router::new().route("/torrents", post(torrents)).with_state(st.clone());
+
+            // add #1 with an explicit title (TorrServer `title` parameter).
+            let (addr1, srv1) = one_shot_http_server(meta.clone()).await?;
+            let (status, v) = post_torrents(
+                &app,
+                json!({"action":"add","link":format!("http://{addr1}/fixture.torrent"),"title":"Film One"}),
+            )
+            .await?;
+            assert_eq!(status, StatusCode::OK);
+            let h1 = v["hash"].as_str().expect("hash").to_string();
+            anyhow::ensure!(h1.len() == 40, "info hash format");
+            assert_eq!(v["title"].as_str(), Some("Film One"), "add honors title");
+            srv1.abort();
+
+            // get reflects the title override; name stays the torrent name.
+            let (status, v) = post_torrents(&app, json!({"action":"get","hash":h1})).await?;
+            assert_eq!(status, StatusCode::OK);
+            assert_eq!(v["title"].as_str(), Some("Film One"));
+            assert_eq!(v["name"].as_str(), Some("fixture.bin"));
+
+            // set renames the entry (TorrServer `set`).
+            let (status, _) = post_torrents(&app, json!({"action":"set","hash":h1,"title":"Renamed"})).await?;
+            assert_eq!(status, StatusCode::OK, "set accepted");
+            let (status, v) = post_torrents(&app, json!({"action":"get","hash":h1})).await?;
+            assert_eq!(status, StatusCode::OK);
+            assert_eq!(v["title"].as_str(), Some("Renamed"), "set updates title");
+
+            // add #2 without title: display title falls back to the torrent name.
+            // Distinct data so the info hash differs from add #1.
+            let data2: Vec<u8> = (0..768u32)
+                .flat_map(|i| Sha256::digest(i.wrapping_mul(3).to_le_bytes()))
+                .take(3072)
+                .collect();
+            let meta2 = fixture_named(&data2, 1024, "second.bin").await?;
+            let (addr2, srv2) = one_shot_http_server(meta2).await?;
+            let (status, v) = post_torrents(
+                &app,
+                json!({"action":"add","link":format!("http://{addr2}/fixture.torrent")}),
+            )
+            .await?;
+            assert_eq!(status, StatusCode::OK, "add #2 body: {v}");
+            let h2 = v["hash"].as_str().expect("hash2").to_string();
+            assert_eq!(v["title"].as_str(), Some("second.bin"), "default title = name");
+            srv2.abort();
+
+            // list shows both entries.
+            let (status, v) = post_torrents(&app, json!({"action":"list"})).await?;
+            assert_eq!(status, StatusCode::OK);
+            let arr = v.as_array().expect("list array");
+            anyhow::ensure!(arr.len() == 2, "two entries listed");
+            let hashes: Vec<&str> = arr.iter().filter_map(|e| e["hash"].as_str()).collect();
+            assert!(hashes.contains(&h1.as_str()) && hashes.contains(&h2.as_str()));
+
+            // drop unregisters one entry (files untouched); unknown hash is 404.
+            let (status, _) = post_torrents(&app, json!({"action":"drop","hash":h1})).await?;
+            assert_eq!(status, StatusCode::OK, "drop accepted");
+            let (status, v) = post_torrents(&app, json!({"action":"list"})).await?;
+            assert_eq!(status, StatusCode::OK);
+            let arr = v.as_array().expect("list after drop");
+            anyhow::ensure!(arr.len() == 1, "one entry after drop");
+            let (status, _) = post_torrents(&app, json!({"action":"drop","hash":"ff".repeat(20)})).await?;
+            assert_eq!(status, StatusCode::NOT_FOUND, "drop unknown hash");
+
+            // set on unknown hash: 404, never a silent 200.
+            let (status, _) = post_torrents(&app, json!({"action":"set","hash":"ff".repeat(20),"title":"x"})).await?;
+            assert_eq!(status, StatusCode::NOT_FOUND, "set unknown hash");
+
+            // wipe clears all registered entries.
+            let (status, _) = post_torrents(&app, json!({"action":"wipe"})).await?;
+            assert_eq!(status, StatusCode::OK, "wipe accepted");
+            let (status, v) = post_torrents(&app, json!({"action":"list"})).await?;
+            assert_eq!(status, StatusCode::OK);
+            assert_eq!(v.as_array().map(|a| a.len()), Some(0), "list empty after wipe");
+
+            unsafe { std::env::remove_var("FETCHD_ALLOWED_SOURCE_HOSTS") };
             Ok::<(), anyhow::Error>(())
         })
         .await?
