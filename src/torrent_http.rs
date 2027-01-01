@@ -172,6 +172,49 @@ struct PendingInfo {
 /// Extract the v1 info hash (btih) from a magnet URI as lowercase hex.
 /// Magnets carry either 40 hex digits or 32 base32 chars; btmh (v2-only)
 /// magnets return None and stay on the legacy synchronous path.
+/// `FETCHD_CROSS_TRACKERS=0` disables the cross-resource pickup.
+fn cross_trackers_enabled() -> bool {
+    std::env::var("FETCHD_CROSS_TRACKERS").ok().as_deref() != Some("0")
+}
+
+/// `dn=` display name of a magnet link, percent-decoded. Malformed or
+/// non-UTF-8 escapes fall back to the raw value.
+fn magnet_display_name(link: &str) -> String {
+    for pair in link.split('&') {
+        if let Some(dn) = pair.strip_prefix("dn=") {
+            return percent_decode(dn);
+        }
+    }
+    String::new()
+}
+
+/// Percent-decode `%XX` escapes; invalid escapes pass through unchanged.
+fn percent_decode(s: &str) -> String {
+    let bytes = s.as_bytes();
+    let mut out: Vec<u8> = Vec::with_capacity(bytes.len());
+    let mut i = 0;
+    while i < bytes.len() {
+        let decoded = (bytes[i] == b'%' && i + 2 < bytes.len())
+            .then(|| u8::from_str_radix(&s[i + 1..i + 3], 16).ok())
+            .flatten();
+        match decoded {
+            Some(v) => {
+                out.push(v);
+                i += 3;
+            }
+            None => {
+                out.push(bytes[i]);
+                i += 1;
+            }
+        }
+    }
+    String::from_utf8(out).unwrap_or_else(|_| s.to_string())
+}
+
+pub(crate) fn magnet_info_hash_hex_pub(link: &str) -> Option<String> {
+    magnet_info_hash_hex(link)
+}
+
 fn magnet_info_hash_hex(link: &str) -> Option<String> {
     let (_, query) = link.split_once("magnet:?")?;
     let mut btih: Option<&str> = None;
@@ -233,6 +276,17 @@ fn pending_status(hash: &str, title: Option<&str>, state: &str) -> Value {
 /// completion removes the orphan from the session instead.
 fn spawn_magnet_resolution(s: Media, hash: String, link: String, seed: bool) {
     tokio::spawn(async move {
+        // Cross-resource retrackers (owner request 2027-01-01): the magnet
+        // from Lampa usually carries trackers of one private resource; find
+        // the same info-hash on public mirrors and merge their announces.
+        // Silent on failure - never blocks or fails the add.
+        let link = if cross_trackers_enabled() {
+            let title = magnet_display_name(&link);
+            let extra = crate::retrack::search_trackers(&title, &hash).await;
+            crate::retrack::append_trackers(&link, &extra)
+        } else {
+            link
+        };
         let added = tokio::time::timeout(Duration::from_secs(1800), async {
             if seed {
                 s.core.add_magnet_seeding(&link).await
@@ -3769,6 +3823,17 @@ mod lampa_compat_acceptance {
             }
         }
         Ok(())
+    }
+
+    #[test]
+    fn magnet_display_name_percent_decodes() {
+        let link = "magnet:?xt=urn:btih:abc&dn=%D0%9A%D1%80%D0%BE%D0%BB%D0%B8%D0%BA%20%D0%94%D0%B6%D0%BE%D0%B4%D0%B6%D0%BE";
+        assert_eq!(magnet_display_name(link), "Кролик Джоджо");
+        assert_eq!(
+            magnet_display_name("magnet:?xt=urn:btih:abc&dn=plain%20name"),
+            "plain name"
+        );
+        assert_eq!(magnet_display_name("magnet:?xt=urn:btih:abc"), "");
     }
 
     #[test]

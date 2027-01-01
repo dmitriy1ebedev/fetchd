@@ -33,6 +33,7 @@ pub mod handoff;
 
 pub mod transfer_error;
 
+pub mod retrack;
 pub mod torrent;
 
 pub mod media_range;
