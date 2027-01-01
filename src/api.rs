@@ -38,14 +38,26 @@ fn retry_at(j: &crate::queue::Job) -> Option<i64> {
     (j.state == "RETRY_WAIT" && j.updated_at > now).then_some(j.updated_at)
 }
 pub fn bearer_valid(headers: &HeaderMap, hash: &[u8; 32]) -> bool {
-    headers
-        .get("authorization")
-        .and_then(|v| v.to_str().ok())
-        .and_then(|v| v.strip_prefix("Bearer "))
-        .is_some_and(|v| {
-            let h: [u8; 32] = Sha256::digest(v.as_bytes()).into();
-            bool::from(h.ct_eq(hash))
-        })
+    let Some(value) = headers.get("authorization").and_then(|v| v.to_str().ok()) else {
+        return false;
+    };
+    if let Some(v) = value.strip_prefix("Bearer ") {
+        let h: [u8; 32] = Sha256::digest(v.as_bytes()).into();
+        return bool::from(h.ct_eq(hash));
+    }
+    // TorrServer/Lampa compatibility: HTTP Basic auth with an arbitrary login
+    // and the fetchd token in the password slot (same hash comparison).
+    if let Some(v) = value.strip_prefix("Basic ") {
+        use base64::Engine as _;
+        if let Ok(decoded) = base64::engine::general_purpose::STANDARD.decode(v.trim_ascii())
+            && let Ok(text) = String::from_utf8(decoded)
+            && let Some((_, pass)) = text.split_once(':')
+        {
+            let h: [u8; 32] = Sha256::digest(pass.as_bytes()).into();
+            return bool::from(h.ct_eq(hash));
+        }
+    }
+    false
 }
 
 fn host_bare(host: &str) -> String {
@@ -476,6 +488,39 @@ pub fn allowed_source(raw: &str, trusted_agent: bool) -> bool {
 #[cfg(test)]
 mod native_metrics_tests {
     use super::*;
+
+    #[test]
+    fn credentials_accept_bearer_and_basic() {
+        use axum::http::HeaderMap;
+        use base64::Engine as _;
+        let token = "lampa-compat-token";
+        let hash: [u8; 32] = Sha256::digest(token.as_bytes()).into();
+        let mut h = HeaderMap::new();
+        h.insert(
+            "authorization",
+            "Bearer lampa-compat-token".parse().unwrap(),
+        );
+        assert!(bearer_valid(&h, &hash), "bearer still accepted");
+        // TorrServer/Lampa send Basic auth with an arbitrary login and the
+        // server password (fetchd token) in the password slot.
+        let basic = format!(
+            "Basic {}",
+            base64::engine::general_purpose::STANDARD.encode("ts:lampa-compat-token")
+        );
+        let mut hb = HeaderMap::new();
+        hb.insert("authorization", basic.parse().unwrap());
+        assert!(bearer_valid(&hb, &hash), "basic auth accepted");
+        let bad = format!(
+            "Basic {}",
+            base64::engine::general_purpose::STANDARD.encode("ts:wrong")
+        );
+        let mut hbad = HeaderMap::new();
+        hbad.insert("authorization", bad.parse().unwrap());
+        assert!(!bearer_valid(&hbad, &hash), "wrong basic password rejected");
+        let mut hjunk = HeaderMap::new();
+        hjunk.insert("authorization", "Basic @@@not-base64@@@".parse().unwrap());
+        assert!(!bearer_valid(&hjunk, &hash), "malformed basic rejected");
+    }
 
     #[tokio::test]
     async fn metrics_authorization_and_schema() -> anyhow::Result<()> {
