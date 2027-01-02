@@ -508,12 +508,13 @@ impl PieceTracker {
         self.chunks.mark_chunk_downloaded(piece)
     }
 
-    /// Update which files are selected for download.
+    /// Update which files are selected for download. Returns `(hns, changed)`; see
+    /// `ChunkTracker::update_only_files`.
     pub fn update_only_files(
         &mut self,
         file_infos: &FileInfos,
         new_only_files: &HashSet<usize>,
-    ) -> anyhow::Result<crate::chunk_tracker::HaveNeededSelected> {
+    ) -> anyhow::Result<(crate::chunk_tracker::HaveNeededSelected, bool)> {
         self.chunks.update_only_files(file_infos, new_only_files)
     }
 

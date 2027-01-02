@@ -140,8 +140,13 @@ pub(crate) fn compute_selected_pieces(
         .filter(|(_, fi)| !fi.attrs.padding)
         .filter(|(id, _)| only_files_is_empty_or_contains(*id))
     {
-        if let Some(r) = bf.get_mut(fi.piece_range_usize()) {
-            r.fill(true);
+        // Fill bit by bit: BitSlice::fill on a sub-range writes whole bytes of the
+        // underlying store when the range is not byte-aligned, clobbering bits of
+        // neighbouring files (e.g. the last piece of a previous file).
+        for idx in fi.piece_range_usize() {
+            if let Some(mut b) = bf.get_mut(idx) {
+                *b = true;
+            }
         }
     }
     bf
@@ -325,17 +330,23 @@ impl ChunkTracker {
         Some(ChunkMarkingResult::NotCompleted)
     }
 
+    /// Applies a new selection of files to download. Returns `(hns, changed)`,
+    /// where `changed` is true when the selected-piece set actually differs from
+    /// the previous one. Callers can skip expensive bookkeeping (e.g. reconnecting
+    /// peers that are no longer needed) when the selection did not change: the
+    /// selection is recomputed on every Range request while streaming.
     pub fn update_only_files(
         &mut self,
         file_infos: &FileInfos,
         new_only_files: &HashSet<usize>,
-    ) -> anyhow::Result<HaveNeededSelected> {
+    ) -> anyhow::Result<(HaveNeededSelected, bool)> {
         let selected = compute_selected_pieces(
             &self.lengths,
             |idx| new_only_files.contains(&idx),
             file_infos,
         );
         let prev_selected = std::mem::replace(&mut self.selected, selected);
+        let changed = prev_selected != self.selected;
 
         // prev_selected=false and selected=true and have=false: requeue the piece
         {
@@ -368,7 +379,7 @@ impl ChunkTracker {
         }
 
         self.hns = self.calc_hns();
-        Ok(self.hns)
+        Ok((self.hns, changed))
     }
 
     pub(crate) fn get_selected_pieces(&self) -> &BF {
@@ -417,7 +428,7 @@ mod tests {
         bitv::BitV, chunk_tracker::HaveNeededSelected, file_info::FileInfo, type_aliases::BF,
     };
 
-    use super::{ChunkTracker, compute_chunk_have_status};
+    use super::{ChunkTracker, compute_chunk_have_status, compute_selected_pieces};
 
     #[test]
     fn test_compute_chunk_status() {
@@ -518,6 +529,67 @@ mod tests {
     }
 
     #[test]
+    fn test_update_only_files_reports_selection_changes() {
+        let piece_len = CHUNK_SIZE * 2 + 1;
+        let total_len = piece_len as u64 * 2 + 1;
+        let l = Lengths::new(total_len, piece_len).unwrap();
+        let all_files = vec![
+            FileInfo {
+                relative_filename: "0".into(),
+                offset_in_torrent: 0,
+                piece_range: 0..1,
+                len: piece_len as u64,
+                attrs: Default::default(),
+            },
+            FileInfo {
+                relative_filename: "1".into(),
+                offset_in_torrent: piece_len as u64,
+                piece_range: 1..3,
+                len: total_len - piece_len as u64,
+                attrs: Default::default(),
+            },
+        ];
+        let bf_len = l.piece_bitfield_bytes();
+        let initial_have = BF::from_boxed_slice(vec![0u8; bf_len].into_boxed_slice());
+        // Files {0, 1} cover pieces 0..3 (file 0: piece 0; file 1: pieces 1..3).
+        let initial_selected = {
+            let mut bf = BF::from_boxed_slice(vec![0u8; bf_len].into_boxed_slice());
+            bf.get_mut(0..3).unwrap().fill(true);
+            bf
+        };
+        let mut ct = ChunkTracker::new(
+            initial_have.clone().into_dyn(),
+            initial_selected.clone(),
+            l,
+            &Default::default(),
+        )
+        .unwrap();
+
+        // Sanity: the constructed selection equals the computed one.
+        let computed = compute_selected_pieces(&l, |idx| [0, 1].contains(&idx), &all_files);
+        let cur = ct.get_selected_pieces();
+        assert_eq!(cur.as_bitslice(), computed.as_bitslice());
+        // Same selection as constructed: the chunk tracker reports no change.
+        assert!(
+            !ct.update_only_files(&all_files, &HashSet::from_iter([0, 1]))
+                .unwrap()
+                .1
+        );
+        // A genuinely new selection is reported.
+        assert!(
+            ct.update_only_files(&all_files, &HashSet::from_iter([1]))
+                .unwrap()
+                .1
+        );
+        // Re-selecting the same files again: no change.
+        assert!(
+            !ct.update_only_files(&all_files, &HashSet::from_iter([1]))
+                .unwrap()
+                .1
+        );
+    }
+
+    #[test]
     fn test_update_only_files() {
         let piece_len = CHUNK_SIZE * 2 + 1;
         let total_len = piece_len as u64 * 2 + 1;
@@ -574,9 +646,11 @@ mod tests {
         .unwrap();
 
         // Select all file, no changes.
+        let (hns, _changed) = ct
+            .update_only_files(&all_files, &HashSet::from_iter([0, 1, 2, 3]))
+            .unwrap();
         assert_eq!(
-            ct.update_only_files(&all_files, &HashSet::from_iter([0, 1, 2, 3]))
-                .unwrap(),
+            hns,
             HaveNeededSelected {
                 have_bytes: 0,
                 selected_bytes: total_len,
@@ -588,9 +662,11 @@ mod tests {
 
         // Select only the first file.
         println!("Select only the first file.");
+        let (hns, _changed) = ct
+            .update_only_files(&all_files, &HashSet::from_iter([0]))
+            .unwrap();
         assert_eq!(
-            ct.update_only_files(&all_files, &HashSet::from_iter([0]))
-                .unwrap(),
+            hns,
             HaveNeededSelected {
                 have_bytes: 0,
                 selected_bytes: all_files[0].len,
@@ -602,9 +678,11 @@ mod tests {
         assert!(!ct.queue_pieces[2]);
 
         // Select only the second file.
+        let (hns, _changed) = ct
+            .update_only_files(&all_files, &HashSet::from_iter([1]))
+            .unwrap();
         assert_eq!(
-            ct.update_only_files(&all_files, &HashSet::from_iter([1]))
-                .unwrap(),
+            hns,
             HaveNeededSelected {
                 have_bytes: 0,
                 selected_bytes: piece_len as u64,
@@ -616,9 +694,11 @@ mod tests {
         assert!(!ct.queue_pieces[2]);
 
         // Select only the third file (zero sized one!).
+        let (hns, _changed) = ct
+            .update_only_files(&all_files, &HashSet::from_iter([2]))
+            .unwrap();
         assert_eq!(
-            ct.update_only_files(&all_files, &HashSet::from_iter([2]))
-                .unwrap(),
+            hns,
             HaveNeededSelected {
                 have_bytes: 0,
                 selected_bytes: 0,
@@ -630,9 +710,11 @@ mod tests {
         assert!(!ct.queue_pieces[2]);
 
         // Select only the fourth file.
+        let (hns, _changed) = ct
+            .update_only_files(&all_files, &HashSet::from_iter([3]))
+            .unwrap();
         assert_eq!(
-            ct.update_only_files(&all_files, &HashSet::from_iter([3]))
-                .unwrap(),
+            hns,
             HaveNeededSelected {
                 have_bytes: 0,
                 selected_bytes: (piece_len + 1) as u64,
@@ -644,9 +726,11 @@ mod tests {
         assert!(ct.queue_pieces[2]);
 
         // Select first and last file
+        let (hns, _changed) = ct
+            .update_only_files(&all_files, &HashSet::from_iter([0, 3]))
+            .unwrap();
         assert_eq!(
-            ct.update_only_files(&all_files, &HashSet::from_iter([0, 3]))
-                .unwrap(),
+            hns,
             HaveNeededSelected {
                 have_bytes: 0,
                 selected_bytes: all_files[0].len + all_files[3].len + 1,
@@ -658,9 +742,11 @@ mod tests {
         assert!(ct.queue_pieces[2]);
 
         // Select all files
+        let (hns, _changed) = ct
+            .update_only_files(&all_files, &HashSet::from_iter([0, 1, 2, 3]))
+            .unwrap();
         assert_eq!(
-            ct.update_only_files(&all_files, &HashSet::from_iter([0, 1, 2, 3]))
-                .unwrap(),
+            hns,
             HaveNeededSelected {
                 have_bytes: 0,
                 selected_bytes: total_len,
