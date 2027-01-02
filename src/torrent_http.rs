@@ -366,7 +366,16 @@ fn status(h: &ManagedTorrent, title: Option<&str>) -> Value {
         .unwrap_or((0, 0, 0));
 
     let files=h.with_metadata(|m|m.file_infos.iter().enumerate().map(|(i,f)|json!({"id":i+1,"path":f.relative_filename.to_string_lossy(),"length":f.len})).collect::<Vec<_>>()).unwrap_or_default();
-    json!({"hash":h.info_hash().as_string(),"name":h.name(),"title":title.unwrap_or(h.name().as_deref().unwrap_or("")),"stat_string":s.state.to_string(),"download_speed":download_speed,"upload_speed":upload_speed,"uploaded_bytes":s.uploaded_bytes,"loaded_size":s.progress_bytes,"torrent_size":s.total_bytes,"active_peers":active_peers,"total_peers":total_peers,"connected_seeders":connected_seeders,"file_stats":files})
+    // Owner 2027-01-02: a fully cached torrent used to look broken in the Lampa
+    // panel (0 peers / 0 bytes while playing from disk). When the data is
+    // complete, report the explicit `fully downloaded` state so the panel can
+    // show that playback is local.
+    let state_str = if s.finished {
+        "fully downloaded".to_string()
+    } else {
+        s.state.to_string()
+    };
+    json!({"hash":h.info_hash().as_string(),"name":h.name(),"title":title.unwrap_or(h.name().as_deref().unwrap_or("")),"stat_string":state_str,"download_speed":download_speed,"upload_speed":upload_speed,"uploaded_bytes":s.uploaded_bytes,"loaded_size":s.progress_bytes,"torrent_size":s.total_bytes,"active_peers":active_peers,"total_peers":total_peers,"connected_seeders":connected_seeders,"file_stats":files})
 }
 async fn register(s: &Media, h: Arc<ManagedTorrent>, title: Option<&str>, seed: bool) -> Value {
     let hash = h.info_hash().as_string();
@@ -4879,6 +4888,53 @@ mod m3u_playlist_acceptance {
         let status = resp.status().as_u16();
         let body = to_bytes(resp.into_body(), usize::MAX).await?;
         Ok((status, String::from_utf8_lossy(&body).into_owned()))
+    }
+
+    /// Owner 2027-01-02: after live acceptance on the TV ("Видео играет без
+    /// единого лага") the owner asked for an explicit "file downloaded"
+    /// indicator: playing a fully cached movie used to look alarming (0 peers,
+    /// 0 bytes). The status must say `fully downloaded` so the panel shows it.
+    #[tokio::test]
+    async fn status_reports_fully_downloaded_for_complete_torrent() -> anyhow::Result<()> {
+        let (_dir, _state, _hash) = seeded_state(&[("movie.mkv", &[5u8; 2048])], vec![]).await?;
+        let v = status_live().await;
+        anyhow::ensure!(
+            v["stat_string"].as_str() == Some("fully downloaded"),
+            "complete torrent must report fully downloaded: {v}"
+        );
+        anyhow::ensure!(
+            v["loaded_size"].as_u64() == v["torrent_size"].as_u64(),
+            "loaded_size must equal torrent_size: {v}"
+        );
+        Ok(())
+    }
+
+    /// A downloading torrent keeps its live stat_string (never
+    /// `fully downloaded`).
+    #[tokio::test]
+    async fn status_keeps_live_string_while_downloading() -> anyhow::Result<()> {
+        let files: &[(&str, &[u8])] = &[("movie.mkv", &[6u8; 2048])];
+        let meta = named_fixture(files, 1024)?;
+        let dir = tempfile::tempdir()?;
+        let root = dir.path().join("core");
+        std::fs::create_dir_all(&root)?;
+        let core = Arc::new(TorrentCore::new(root).await?);
+        let h = core.add_metainfo(meta).await?;
+        let v = status(&h, None);
+        anyhow::ensure!(
+            v["stat_string"].as_str() != Some("fully downloaded"),
+            "partial torrent must not report fully downloaded: {v}"
+        );
+        Ok(())
+    }
+
+    /// Helper: seeded torrent status JSON (same path as /torrents get).
+    async fn status_live() -> Value {
+        let (_dir, state, _h) = seeded_state(&[("movie.mkv", &[5u8; 2048])], vec![])
+            .await
+            .unwrap();
+        let h = state.entries.read().await.values().next().unwrap().clone();
+        status(&h, None)
     }
 
     #[tokio::test]
