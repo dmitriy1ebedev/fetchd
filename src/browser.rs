@@ -115,7 +115,7 @@ pub async fn transfer(
         .map(std::path::PathBuf::from)
         .unwrap_or_else(|| {
             std::path::PathBuf::from(std::env::var_os("HOME").unwrap_or_default())
-                .join("AI-Server/fetchd/adapters")
+                .join("fetchd/adapters")
         });
     let mut cmd = match job.engine.as_str() {
         "webkit" => tokio::process::Command::new(root.join("fetchd-webkit")),

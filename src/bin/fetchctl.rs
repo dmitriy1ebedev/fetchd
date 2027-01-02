@@ -9,7 +9,7 @@ struct Args {
     /// API port (or FETCHD_PORT)
     #[arg(long, default_value_t = 8765)]
     port: u16,
-    /// Bearer token file (or FETCHD_TOKEN_FILE; default: /Users/dmitriy/server/fetchd/token)
+    /// Bearer token file (or FETCHD_TOKEN_FILE; default: $HOME/fetchd/token)
     #[arg(long)]
     token_file: Option<PathBuf>,
     #[command(subcommand)]
@@ -112,13 +112,12 @@ fn resolve_token_file(arg: Option<PathBuf>) -> Result<PathBuf> {
     {
         return Ok(PathBuf::from(p));
     }
-    for p in [
-        "/Users/dmitriy/server/fetchd/token",
-        "/Users/dmitriy/AI-Server/fetchd/token",
-    ] {
-        let p = PathBuf::from(p);
-        if p.is_file() {
-            return Ok(p);
+    if let Ok(home) = std::env::var("HOME") {
+        for rel in ["fetchd/token", ".config/fetchd/token"] {
+            let p = PathBuf::from(&home).join(rel);
+            if p.is_file() {
+                return Ok(p);
+            }
         }
     }
     bail!("token file not specified (use --token-file or FETCHD_TOKEN_FILE)")

@@ -1,7 +1,7 @@
 #!/bin/bash
 set -euo pipefail
 umask 077
-D=${FETCHD_HOME:-$HOME/AI-Server/fetchd}
+D=${FETCHD_HOME:-$HOME/fetchd}
 S=${1:?verified release directory required}
 LABEL=${FETCHD_LABEL:-local.ai.fetchd}
 DOMAIN=gui/$(id -u)

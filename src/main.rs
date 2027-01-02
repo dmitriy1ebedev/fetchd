@@ -194,7 +194,7 @@ async fn run() -> Result<()> {
         } => {
             let home =
                 std::env::var_os("HOME").ok_or_else(|| anyhow::anyhow!("HOME unavailable"))?;
-            let root = PathBuf::from(home).join("AI-Server/fetchd/adapters");
+            let root = PathBuf::from(home).join("fetchd/adapters");
             let mut command = if engine == "webkit" {
                 std::process::Command::new(root.join("fetchd-webkit"))
             } else {

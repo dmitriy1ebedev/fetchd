@@ -22,10 +22,10 @@ import time
 import urllib.error
 import urllib.request
 
-BASE = os.environ.get("LAMPA_E2E_BASE", "http://192.168.0.186:8091")
+BASE = os.environ.get("LAMPA_E2E_BASE", "http://127.0.0.1:8091")
 FIXTURE_NAME = "lampa-e2e.mkv"
 STAND_TORRENT_ROOT = os.environ.get(
-    "LAMPA_E2E_TORRENT_ROOT", "/Users/dmitriy/server/fetchd-lampa/torrents"
+    "LAMPA_E2E_TORRENT_ROOT", os.path.expanduser("~/fetchd-lampa/torrents")
 )
 PIECE = 65536
 OPENER = urllib.request.build_opener(urllib.request.ProxyHandler({}))
