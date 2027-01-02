@@ -1360,6 +1360,11 @@ async fn stream(
     uri: axum::http::Uri,
 ) -> Response {
     let Some(link) = q.get("link").cloned() else {
+        // Diagnostics (2027-01-02): record which params a probing client sent.
+        tracing::warn!(
+            "stream rejected: missing link param, query keys={:?}",
+            q.keys().collect::<Vec<_>>()
+        );
         return StatusCode::BAD_REQUEST.into_response();
     };
     let hash = if s.entries.read().await.contains_key(&link) {
@@ -1398,6 +1403,11 @@ async fn stream(
     }
     // TorrServer/Lampa send `play` or `preload`; both start the stream.
     if !q.contains_key("play") && !q.contains_key("preload") {
+        // Diagnostics (2027-01-02): record probe attempts missing the play flag.
+        tracing::warn!(
+            "stream rejected: no play/preload param, query keys={:?}",
+            q.keys().collect::<Vec<_>>()
+        );
         return StatusCode::NOT_IMPLEMENTED.into_response();
     }
     let id = q.get("index").and_then(|v| v.parse().ok()).unwrap_or(1);
@@ -1422,7 +1432,12 @@ async fn settings(CompatJson(r): CompatJson<SettingsRequest>) -> Response {
             "ReadAhead": 16 * 1024 * 1024,
         }))
         .into_response(),
-        _ => error(StatusCode::BAD_REQUEST, "unsupported action"),
+        _ => {
+            // Diagnostics (2027-01-02): Lampa handshake failures arrive as 400s
+            // with no detail in the access log; record what was actually sent.
+            tracing::warn!("settings rejected: unsupported action={:?}", r.action);
+            error(StatusCode::BAD_REQUEST, "unsupported action")
+        }
     }
 }
 
