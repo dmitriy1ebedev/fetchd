@@ -1519,6 +1519,18 @@ impl PeerHandler {
                                 .generation,
                         )))
                     }
+                    AcquireResult::Helping(piece) => {
+                        // Joining an urgent piece as a helper (rqbit#696):
+                        // the owner keeps its generation; our chunks echo it.
+                        debug!("helping with urgent piece {}", piece);
+                        Ok(Some((
+                            piece,
+                            pieces
+                                .get_inflight(piece)
+                                .expect("helping piece must exist")
+                                .generation,
+                        )))
+                    }
                     AcquireResult::NoneAvailable => Ok(None),
                 }
             })
@@ -1996,8 +2008,11 @@ impl PeerHandler {
                     .map(|l| l.read());
 
                 match g.get_pieces()?.get_inflight(chunk_info.piece_index) {
+                    // Owner or an urgent-piece helper (rqbit#696); the
+                    // generation check rejects stale chunks after a steal.
                     Some(inflight)
-                        if inflight.peer == addr && inflight.generation == generation => {}
+                        if inflight.is_downloaded_by(addr) && inflight.generation == generation => {
+                    }
                     Some(inflight) => {
                         debug!(
                             "in-flight piece {} was stolen by {}, ignoring",
