@@ -30,6 +30,16 @@ STAND_TORRENT_ROOT = os.environ.get(
 PIECE = 65536
 OPENER = urllib.request.build_opener(urllib.request.ProxyHandler({}))
 
+# Optional bearer auth: authenticated stands (e.g. the systemd unit in a VM)
+# require "Authorization: Bearer <token>"; the anonymous Lampa stand does not.
+TOKEN = os.environ.get("LAMPA_E2E_TOKEN", "").strip()
+
+def auth_headers(extra=None):
+    h = dict(extra or {})
+    if TOKEN:
+        h["Authorization"] = f"Bearer {TOKEN}"
+    return h
+
 failures = []
 
 
@@ -69,7 +79,7 @@ def post_json(path, obj):
     req = urllib.request.Request(
         BASE + path,
         data=json.dumps(obj).encode(),
-        headers={"content-type": "application/json"},
+        headers=auth_headers({"content-type": "application/json"}),
         method="POST",
     )
     with OPENER.open(req, timeout=15) as r:
@@ -104,7 +114,7 @@ def main():
     req = urllib.request.Request(
         BASE + "/torrent/upload?seed=1",
         data=body,
-        headers={"content-type": f"multipart/form-data; boundary={boundary}"},
+        headers=auth_headers({"content-type": f"multipart/form-data; boundary={boundary}"}),
         method="POST",
     )
     try:
@@ -139,7 +149,7 @@ def main():
     # 3. stream — Lampa opens /stream/<name>?link=<hash>&index=1&play
     url = f"{BASE}/stream/{FIXTURE_NAME}?link={info_hash}&index=1&play"
     try:
-        req = urllib.request.Request(url)
+        req = urllib.request.Request(url, headers=auth_headers())
         with OPENER.open(req, timeout=60) as r:
             got = r.read()
         step("stream: byte-exact full body", got == data, f"{len(got)} bytes")
@@ -148,7 +158,7 @@ def main():
 
     # 3b. range read (players seek; TorrServer-style clients rely on 206)
     try:
-        req = urllib.request.Request(url, headers={"Range": "bytes=1048576-1049600"})
+        req = urllib.request.Request(url, headers=auth_headers({"Range": "bytes=1048576-1049600"}))
         with OPENER.open(req, timeout=30) as r:
             part = r.read()
             code = r.status
@@ -163,7 +173,7 @@ def main():
     try:
         req = urllib.request.Request(
             f"{BASE}/stream/{FIXTURE_NAME}?link={info_hash}&index=1&preload",
-            headers={"Range": "bytes=0-15"},
+            headers=auth_headers({"Range": "bytes=0-15"}),
         )
         with OPENER.open(req, timeout=30) as r:
             head = r.read()
@@ -196,7 +206,7 @@ def main():
 
     # 5b. m3u playlists (TorrServer compatibility)
     try:
-        req = urllib.request.Request(f"{BASE}/playlist?hash={info_hash}")
+        req = urllib.request.Request(f"{BASE}/playlist?hash={info_hash}", headers=auth_headers())
         with OPENER.open(req, timeout=15) as r:
             playlist = r.read().decode()
         step("playlist: media-only m3u",
@@ -205,7 +215,7 @@ def main():
     except Exception as e:
         step("playlist: media-only m3u", False, str(e))
     try:
-        req = urllib.request.Request(f"{BASE}/playlistall/all.m3u")
+        req = urllib.request.Request(f"{BASE}/playlistall/all.m3u", headers=auth_headers())
         with OPENER.open(req, timeout=15) as r:
             allm3u = r.read().decode()
         step("playlistall: bundled m3u",

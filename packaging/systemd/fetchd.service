@@ -1,9 +1,11 @@
 # fetchd experimental daemon — systemd unit (Ubuntu arm64/x86_64 acceptance-tested)
 #
-# Acceptance evidence (2027-01-01, Ubuntu 24.04 arm64, systemd in privileged container,
-# exact unit below with only --port changed):
-#   enable --now -> active; root probe 200 with bearer token;
+# Acceptance evidence (2027-01-02, Ubuntu 24.04 noble arm64 VM, systemd):
+#   enable --now -> active; unauthenticated probe 401, bearer-token probe 200;
 #   kill -9 MainPID -> automatic restart (Restart=on-failure), probe 200 after restart.
+#   The unit runs as User=fetchd: the daemon requires the state dir owner to
+#   match the process euid ("state owner mismatch" otherwise), and the bootstrap
+#   below creates the dirs owned by fetchd.
 #
 # Requirements enforced by the daemon (see src/daemon.rs, src/bin/fetchd.rs):
 #   - state dir must pre-exist: directory, owned by the service user, mode 0700
@@ -24,6 +26,8 @@ Description=fetchd experimental daemon
 After=network.target
 
 [Service]
+User=fetchd
+Group=fetchd
 ExecStart=/usr/local/bin/fetchd --experimental --state-dir /var/lib/fetchd --root /srv/fetchd-root --torrent-root /srv/fetchd-torrents --token-file /var/lib/fetchd/token --port 8765
 Restart=on-failure
 RestartSec=2
