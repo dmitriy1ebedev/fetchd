@@ -1497,7 +1497,11 @@ impl PeerHandler {
                                 .is_some()
                         },
                     },
-                    self.state.shared.options.allow_background_download,
+                    self.state
+                        .shared
+                        .options
+                        .allow_background_download
+                        .load(Ordering::Relaxed),
                 );
 
                 match result {
@@ -1702,7 +1706,13 @@ impl PeerHandler {
     // Reconcile only this peer's reservations against all active readers.
     // Preserve the established peer -> torrent state lock ordering.
     fn reconcile_stream_reservations(&self) {
-        if self.state.shared.options.allow_background_download {
+        if self
+            .state
+            .shared
+            .options
+            .allow_background_download
+            .load(Ordering::Relaxed)
+        {
             return;
         }
         let released = self
@@ -1771,7 +1781,13 @@ impl PeerHandler {
             if self.can_send_request() {
                 return;
             }
-            if self.state.shared.options.allow_background_download {
+            if self
+                .state
+                .shared
+                .options
+                .allow_background_download
+                .load(Ordering::Relaxed)
+            {
                 notified.await;
             } else {
                 tokio::select! {

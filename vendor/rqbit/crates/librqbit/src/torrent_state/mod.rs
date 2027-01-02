@@ -10,7 +10,7 @@ use std::net::SocketAddr;
 use std::path::{Path, PathBuf};
 use std::sync::Arc;
 use std::sync::Weak;
-use std::sync::atomic::Ordering;
+use std::sync::atomic::{AtomicBool, Ordering};
 use std::time::Duration;
 
 use anyhow::Context;
@@ -113,7 +113,12 @@ pub(crate) struct ManagedTorrentOptions {
     pub peer_connect_timeout: Option<Duration>,
     pub peer_read_write_timeout: Option<Duration>,
     pub peer_max_request_window: Option<usize>,
-    pub allow_background_download: bool,
+    /// TorrServer-style streaming mode (fetchd 2027-01-02). Atomic so the
+    /// mode can be switched on after the add completes (magnet metadata is
+    /// only known once `add_torrent` resolves it): flipping to `false`
+    /// restricts new piece reservations to active stream windows and stops
+    /// background downloading of the rest of a multi-file pack.
+    pub allow_background_download: AtomicBool,
     pub allow_overwrite: bool,
     pub output_folder: PathBuf,
     pub ratelimits: LimitsConfig,
@@ -249,6 +254,20 @@ impl ManagedTorrent {
 
     pub fn info_hash(&self) -> Id20 {
         self.shared.info_hash
+    }
+
+    /// Switch TorrServer-style streaming mode at runtime.
+    ///
+    /// `false` restricts new piece reservations to active stream windows:
+    /// only pieces around the current reader positions are downloaded, the
+    /// rest of a multi-file pack stays untouched (no background race for
+    /// the whole pack). `true` restores ordinary downloading. Already
+    /// in-flight reservations are reconciled by the stream bookkeeping.
+    pub fn set_allow_background_download(&self, allow: bool) {
+        self.shared
+            .options
+            .allow_background_download
+            .store(allow, Ordering::Relaxed);
     }
 
     pub fn only_files(&self) -> Option<Vec<usize>> {
