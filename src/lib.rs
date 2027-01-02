@@ -36,6 +36,7 @@ pub mod transfer_error;
 pub mod retention;
 pub mod retrack;
 pub mod torrent;
+pub mod torrent_registry;
 
 pub mod media_range;
 

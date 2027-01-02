@@ -405,6 +405,7 @@ async fn register(s: &Media, h: Arc<ManagedTorrent>, title: Option<&str>, seed: 
     if let Some(p) = retention_file(s) {
         crate::retention::record_gone(&p, &hash);
     }
+    remember_registry(s, &h, title, seed);
     s.entries.write().await.insert(hash, h);
     v
 }
@@ -485,6 +486,96 @@ async fn drop_torrent(s: &Media, hash: &str, h: &Arc<ManagedTorrent>) -> anyhow:
     } else {
         s.core.remove_files(h).await
     }
+}
+
+/// On-disk location of the torrent registry (startup restore).
+fn registry_file(s: &Media) -> Option<std::path::PathBuf> {
+    s.state_dir
+        .as_ref()
+        .map(|d| crate::torrent_registry::registry_path(d))
+}
+
+/// Persist a registered torrent's metainfo so the next startup can re-add
+/// it without metadata resolution (owner 2027-01-02: the 28 s hash
+/// re-check of a whole pack blocked the Lampa episode list after every
+/// restart). Only resolved metadata is stored; failed magnet adds never
+/// reach register(), so they create no entry.
+fn remember_registry(s: &Media, h: &Arc<ManagedTorrent>, title: Option<&str>, seed: bool) {
+    let Some(path) = registry_file(s) else {
+        return;
+    };
+    let Ok(bytes) = h.with_metadata(|m| m.torrent_bytes.clone()) else {
+        return;
+    };
+    if bytes.len() > crate::torrent_registry::MAX_METAINFO_BYTES {
+        tracing::warn!("torrent registry: metainfo too large, not stored");
+        return;
+    }
+    use base64::Engine as _;
+    crate::torrent_registry::record_add(
+        &path,
+        crate::torrent_registry::RegistryEntry {
+            hash: h.info_hash().as_string(),
+            title: title.map(str::to_string),
+            seed,
+            metainfo: base64::engine::general_purpose::STANDARD.encode(&bytes),
+            added_at: crate::retention::now_stamp(),
+        },
+    );
+}
+
+/// Re-add every registry torrent in the background at startup. Re-adding
+/// from metainfo bytes skips metadata resolution — only the hash check
+/// against data already on disk remains. Read-only mode restores nothing.
+fn spawn_registry_restore(s: Media) {
+    if is_read_only(&s) {
+        return;
+    }
+    let Some(path) = registry_file(&s) else {
+        return;
+    };
+    let entries = crate::torrent_registry::load(&path).entries;
+    if entries.is_empty() {
+        return;
+    }
+    let Ok(handle) = tokio::runtime::Handle::try_current() else {
+        tracing::warn!("no tokio runtime; registry restore not spawned");
+        return;
+    };
+    handle.spawn(async move {
+        use base64::Engine as _;
+        let mut restored = 0;
+        for e in entries {
+            let bytes =
+                match base64::engine::general_purpose::STANDARD.decode(e.metainfo.trim_ascii()) {
+                    Ok(b) if b.len() <= crate::torrent_registry::MAX_METAINFO_BYTES => b,
+                    _ => {
+                        tracing::warn!(hash = %e.hash, "registry: bad metainfo, skipped");
+                        continue;
+                    }
+                };
+            if s.entries.read().await.contains_key(&e.hash) {
+                continue;
+            }
+            let added = if e.seed {
+                s.core.add_metainfo_seeding(bytes).await
+            } else {
+                s.core.add_metainfo(bytes).await
+            };
+            match added {
+                Ok(h) => {
+                    register(&s, h, e.title.as_deref(), e.seed).await;
+                    restored += 1;
+                }
+                Err(err) => {
+                    tracing::warn!(hash = %e.hash, error = %err, "registry: restore failed")
+                }
+            }
+        }
+        if restored > 0 {
+            tracing::info!(restored, "registry: torrents restored at startup");
+        }
+    });
 }
 
 /// Idle TTL for registered torrents; an explicit `ttl` wins, then
@@ -862,6 +953,11 @@ async fn torrents(State(s): State<Media>, CompatJson(r): CompatJson<Request>) ->
             s.pending.write().await.clear();
             s.titles.lock().unwrap_or_else(|e| e.into_inner()).clear();
             s.activity.lock().unwrap_or_else(|e| e.into_inner()).clear();
+            // Wipe means "everything gone": clear the registry so nothing
+            // resurrects at startup.
+            if let Some(p) = registry_file(&s) {
+                crate::torrent_registry::clear(&p);
+            }
             tracing::info!(removed, "all torrents wiped");
             StatusCode::OK.into_response()
         }
@@ -883,6 +979,11 @@ async fn torrents(State(s): State<Media>, CompatJson(r): CompatJson<Request>) ->
                         .lock()
                         .unwrap_or_else(|e| e.into_inner())
                         .remove(hash);
+                    // Explicit drop: the torrent must not resurrect on the
+                    // next startup.
+                    if let Some(p) = registry_file(&s) {
+                        crate::torrent_registry::record_gone(&p, hash);
+                    }
                     StatusCode::OK.into_response()
                 }
                 Err(_) => error(StatusCode::CONFLICT, "remove failed"),
@@ -1829,6 +1930,7 @@ pub fn router_with_state_dir(
         viewed_path,
     };
     spawn_reaper(state.clone());
+    spawn_registry_restore(state.clone());
     Router::new()
         .route("/", get(root_status))
         .route("/echo", get(|| async { "fetchd-experimental" }))
@@ -2174,6 +2276,121 @@ mod add_link_etag_acceptance {
             viewed: Default::default(),
             viewed_path: None,
         }
+    }
+
+    pub(super) fn state_with_dir(core: Arc<TorrentCore>, state_dir: std::path::PathBuf) -> Media {
+        let viewed_path = Some(state_dir.join("viewed.json"));
+        Media {
+            core,
+            entries: Default::default(),
+            pending: Default::default(),
+            activity: Default::default(),
+            titles: Default::default(),
+            ttl: None,
+            seeding: Default::default(),
+            delete_files: None,
+            read_only: None,
+            state_dir: Some(state_dir),
+            viewed: Default::default(),
+            viewed_path,
+        }
+    }
+
+    #[tokio::test(flavor = "multi_thread", worker_threads = 4)]
+    async fn registry_records_add_drop_and_restores_on_startup() -> anyhow::Result<()> {
+        tokio::time::timeout(Duration::from_secs(60), async {
+            let original: Vec<u8> = (0..4096u32)
+                .flat_map(|i| Sha256::digest(i.to_le_bytes()))
+                .collect();
+            let meta = fixture(&original, 1024).await?;
+            // Safety: tests run in one process and only touch fetchd env vars.
+            unsafe {
+                std::env::set_var("FETCHD_ALLOWED_SOURCE_HOSTS", "127.0.0.1");
+                std::env::remove_var("FETCHD_NETWORK_MODE");
+            }
+            let (addr, srv) = one_shot_http_server(meta.clone()).await?;
+            let state_dir = tempfile::tempdir()?;
+            let client = tempfile::tempdir()?;
+            let core = Arc::new(TorrentCore::new(client.path().join("core")).await?);
+            let st = state_with_dir(core, state_dir.path().to_path_buf());
+            let app = Router::new()
+                .route("/torrents", post(torrents))
+                .with_state(st.clone());
+            let post = |json: serde_json::Value| {
+                let app = app.clone();
+                async move {
+                    let req = axum::http::Request::builder()
+                        .method("POST")
+                        .uri("/torrents")
+                        .header("content-type", "application/json")
+                        .body(Body::from(json.to_string()))
+                        .unwrap();
+                    let resp = app.oneshot(req).await.unwrap();
+                    let status = resp.status();
+                    let body = to_bytes(resp.into_body(), usize::MAX).await.unwrap();
+                    (status, body)
+                }
+            };
+            // Add: the registry must gain the entry with the full metainfo.
+            let (status, body) = post(
+                serde_json::json!({"action":"add","link":format!("http://{addr}/fixture.torrent")}),
+            )
+            .await;
+            assert_eq!(status, StatusCode::OK);
+            let v: serde_json::Value = serde_json::from_slice(&body)?;
+            let hash = v["hash"].as_str().expect("hash").to_string();
+            let reg_path = crate::torrent_registry::registry_path(state_dir.path());
+            let data = crate::torrent_registry::load(&reg_path);
+            assert_eq!(data.entries.len(), 1, "registry entry on add");
+            assert_eq!(data.entries[0].hash, hash);
+            use base64::Engine as _;
+            let stored = base64::engine::general_purpose::STANDARD
+                .decode(data.entries[0].metainfo.trim_ascii())?;
+            assert_eq!(stored, meta, "registry stores the full metainfo");
+            srv.abort(); // Explicit drop: the entry must go, or the torrent resurrects.
+            let (status, _) = post(serde_json::json!({"action":"rem","hash":hash})).await;
+            assert_eq!(status, StatusCode::OK);
+            assert!(
+                crate::torrent_registry::load(&reg_path).entries.is_empty(),
+                "registry entry removed on rem"
+            );
+            // Startup restore: a fresh Media over the same state dir brings
+            // the torrent back from the registry without any add call.
+            // (Re-record as if the daemon shut down with the torrent added.)
+            let metainfo_b64 = base64::engine::general_purpose::STANDARD.encode(&meta);
+            crate::torrent_registry::record_add(
+                &reg_path,
+                crate::torrent_registry::RegistryEntry {
+                    hash: hash.clone(),
+                    title: None,
+                    seed: false,
+                    metainfo: metainfo_b64,
+                    added_at: crate::retention::now_stamp(),
+                },
+            );
+            let core2 = Arc::new(TorrentCore::new(client.path().join("core2")).await?);
+            let st2 = state_with_dir(core2, state_dir.path().to_path_buf());
+            let entries2 = st2.entries.clone();
+            let hash2 = hash.clone();
+            spawn_registry_restore(st2.clone());
+            let mut restored = false;
+            for _ in 0..100 {
+                if entries2.read().await.contains_key(&hash2) {
+                    restored = true;
+                    break;
+                }
+                tokio::time::sleep(Duration::from_millis(100)).await;
+            }
+            assert!(restored, "registry restore re-adds the torrent");
+            unsafe {
+                std::env::remove_var("FETCHD_ALLOWED_SOURCE_HOSTS");
+                std::env::set_var("FETCHD_NETWORK_MODE", "trusted-agent");
+            }
+            Ok::<(), anyhow::Error>(())
+        })
+        .await??;
+        unsafe { std::env::remove_var("FETCHD_NETWORK_MODE") };
+        Ok(())
     }
 
     #[tokio::test(flavor = "multi_thread", worker_threads = 4)]
