@@ -38,6 +38,23 @@ impl WindowPolicy {
         );
         Ok(())
     }
+
+    /// TorrServer parity (`ReaderReadAHead`): size of the reader's read-ahead
+    /// window. `FETCHD_READER_AHEAD_MB` overrides the initial window size,
+    /// clamped into `[min_bytes, max_bytes]`; unset/empty/0/invalid keeps the
+    /// default. TorrServer expresses read-ahead as a share of its cache
+    /// (default 95%); fetchd's window is absolute bytes, so the knob is the
+    /// window size in MiB (owner 2027-01-02).
+    pub fn from_env() -> Self {
+        let mut p = Self::default();
+        if let Ok(raw) = std::env::var("FETCHD_READER_AHEAD_MB")
+            && let Ok(mb) = raw.trim().parse::<u64>()
+            && mb > 0
+        {
+            p.initial_bytes = mb.saturating_mul(MIB).clamp(p.min_bytes, p.max_bytes);
+        }
+        p
+    }
 }
 
 pub struct AdaptiveWindow {
@@ -102,6 +119,61 @@ impl AdaptiveWindow {
 #[cfg(test)]
 mod tests {
     use super::*;
+    #[test]
+    fn reader_ahead_mb_from_env() {
+        let guard = EnvGuard::set("FETCHD_READER_AHEAD_MB", None);
+        // Unset: default initial window.
+        assert_eq!(WindowPolicy::from_env().initial_bytes, 32 * MIB);
+        // Explicit MiB value overrides.
+        guard.put(Some("8"));
+        assert_eq!(WindowPolicy::from_env().initial_bytes, 8 * MIB);
+        // Zero / empty / garbage fall back to default.
+        for v in ["0", "", "  ", "abc", "-3"] {
+            guard.put(Some(v));
+            assert_eq!(
+                WindowPolicy::from_env().initial_bytes,
+                32 * MIB,
+                "value {v:?}"
+            );
+        }
+        // Clamped into [min_bytes, max_bytes].
+        guard.put(Some("999"));
+        assert_eq!(WindowPolicy::from_env().initial_bytes, 128 * MIB);
+        guard.put(Some("1"));
+        assert_eq!(WindowPolicy::from_env().initial_bytes, 4 * MIB);
+        // Result still validates.
+        guard.put(Some("64"));
+        WindowPolicy::from_env().validate().unwrap();
+    }
+
+    struct EnvGuard {
+        key: &'static str,
+        prev: Option<String>,
+    }
+    impl EnvGuard {
+        fn set(key: &'static str, v: Option<&str>) -> Self {
+            let prev = std::env::var(key).ok();
+            match v {
+                Some(v) => unsafe { std::env::set_var(key, v) },
+                None => unsafe { std::env::remove_var(key) },
+            }
+            Self { key, prev }
+        }
+        fn put(&self, v: Option<&str>) {
+            match v {
+                Some(v) => unsafe { std::env::set_var(self.key, v) },
+                None => unsafe { std::env::remove_var(self.key) },
+            }
+        }
+    }
+    impl Drop for EnvGuard {
+        fn drop(&mut self) {
+            match &self.prev {
+                Some(v) => unsafe { std::env::set_var(self.key, v) },
+                None => unsafe { std::env::remove_var(self.key) },
+            }
+        }
+    }
     #[test]
     fn grows_and_respects_maximum() {
         let mut a = AdaptiveWindow::new(WindowPolicy::default()).unwrap();

@@ -597,9 +597,6 @@ impl futures_util::Stream for TrackedStream {
         }
     }
 }
-/// TorrServer parity: global session-level upload cap and peer-connection
-/// limit. Env knobs shared with the download cap via torrent.rs.
-
 /// TorrServer `--max-size` parity: reject streams of files larger than
 /// FETCHD_MAX_SIZE bytes (403, same as stream.go:83). Guard for capped
 /// installs; unset/0/invalid = unlimited.
@@ -682,10 +679,10 @@ async fn upload(
     }
 }
 async fn torrents(State(s): State<Media>, CompatJson(r): CompatJson<Request>) -> Response {
-    let mutation = match r.action.as_str() {
-        "set" | "wipe" | "rem" | "drop" | "add" | "clean_orphans" => true,
-        _ => false,
-    };
+    let mutation = matches!(
+        r.action.as_str(),
+        "set" | "wipe" | "rem" | "drop" | "add" | "clean_orphans"
+    );
     if mutation && is_read_only(&s) {
         return read_only_response();
     }
@@ -1348,7 +1345,7 @@ async fn serve(s: Media, hash: String, index: usize, headers: HeaderMap) -> Resp
         h.stream_with_read_ahead_at(
             id,
             start,
-            crate::adaptive_window::WindowPolicy::default().initial_bytes,
+            crate::adaptive_window::WindowPolicy::from_env().initial_bytes,
         ),
     )
     .await
@@ -1374,8 +1371,10 @@ async fn serve(s: Media, hash: String, index: usize, headers: HeaderMap) -> Resp
         (
             reader.take(count - pre.len() as u64),
             pre,
-            crate::adaptive_window::AdaptiveWindow::new(Default::default())
-                .expect("valid default policy"),
+            crate::adaptive_window::AdaptiveWindow::new(
+                crate::adaptive_window::WindowPolicy::from_env(),
+            )
+            .expect("valid env policy"),
             std::time::Instant::now(),
         ),
         |(mut r, first, mut controller, last)| async move {

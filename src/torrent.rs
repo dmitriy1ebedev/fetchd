@@ -214,7 +214,6 @@ impl TorrentCore {
                 ratelimits: librqbit::limits::LimitsConfig {
                     download_bps: dl_bps_from_env(),
                     upload_bps: ul_bps_from_env(),
-                    ..Default::default()
                 },
                 // TorrServer parity (ConnectionsLimit): peer-connection cap.
                 peer_limit: peer_limit_from_env(),
