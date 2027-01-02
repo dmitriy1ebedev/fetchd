@@ -1402,7 +1402,18 @@ impl PeerHandler {
                 format!("[{}][addr={}]wait_for_peer", self.state.shared.id, handle),
                 async move {
                     trace!("waiting to reconnect again");
-                    tokio::time::sleep(dur).await;
+                    // Wake early if an active stream is stalled waiting for a
+                    // piece this peer may have, instead of sleeping out the
+                    // full backoff (up to an hour).
+                    let stalled = self.state.streams.stall_changed.notified();
+                    tokio::pin!(stalled);
+                    stalled.as_mut().enable();
+                    tokio::select! {
+                        _ = tokio::time::sleep(dur) => {}
+                        _ = &mut stalled => {
+                            trace!("stream stalled, waking peer from backoff early");
+                        }
+                    }
                     trace!("finished waiting");
                     let should_requeue = self
                         .state

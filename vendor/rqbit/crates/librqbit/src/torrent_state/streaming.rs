@@ -3,10 +3,10 @@ use std::{
     io::SeekFrom,
     sync::{
         Arc,
-        atomic::{AtomicUsize, Ordering},
+        atomic::{AtomicU64, AtomicUsize, Ordering},
     },
     task::{Poll, Waker},
-    time::Instant,
+    time::{Instant, SystemTime, UNIX_EPOCH},
 };
 
 use anyhow::Context;
@@ -29,6 +29,16 @@ type StreamId = usize;
 const PER_STREAM_BUF_DEFAULT: u64 = 32 * 1024 * 1024;
 const READ_AHEAD_MIN: u64 = 1024 * 1024;
 const READ_AHEAD_MAX: u64 = 128 * 1024 * 1024;
+
+// Minimum interval between stall-driven peer wakeups; prevents reconnect storms.
+const STALL_WAKE_MIN_INTERVAL_MS: u64 = 2_000;
+
+fn now_ms() -> u64 {
+    SystemTime::now()
+        .duration_since(UNIX_EPOCH)
+        .unwrap_or_default()
+        .as_millis() as u64
+}
 
 fn validate_read_ahead(bytes: u64) -> anyhow::Result<()> {
     anyhow::ensure!(
@@ -67,11 +77,33 @@ impl StreamState {
 #[derive(Default)]
 pub(crate) struct TorrentStreams {
     pub(crate) demand_changed: tokio::sync::Notify,
+    /// Notified when an active stream stalls on a missing piece; wakes peers
+    /// waiting out their backoff so they can retry instead of sleeping for up
+    /// to an hour while the player waits.
+    pub(crate) stall_changed: tokio::sync::Notify,
+    last_stall_wake_ms: AtomicU64,
     next_stream_id: AtomicUsize,
     streams: DashMap<StreamId, StreamState>,
 }
 
 impl TorrentStreams {
+    /// Signal a stalled stream. Throttled so poll storms cannot turn into a
+    /// peer reconnect storm.
+    pub(crate) fn notify_stall(&self) {
+        let now = now_ms();
+        let last = self.last_stall_wake_ms.load(Ordering::Relaxed);
+        if now.saturating_sub(last) < STALL_WAKE_MIN_INTERVAL_MS {
+            return;
+        }
+        if self
+            .last_stall_wake_ms
+            .compare_exchange(last, now, Ordering::Relaxed, Ordering::Relaxed)
+            .is_ok()
+        {
+            self.stall_changed.notify_waiters();
+        }
+    }
+
     fn next_id(&self) -> usize {
         self.next_stream_id.fetch_add(1, Ordering::Relaxed)
     }
@@ -214,6 +246,9 @@ impl AsyncRead for FileStream {
             have
         }));
         if !have {
+            // A stream is blocked on this piece: wake peers sleeping in backoff
+            // so one holding the piece can retry sooner.
+            self.streams.notify_stall();
             debug!(stream_id = self.stream_id, file_id = self.file_id, piece_id = %current.id, "poll pending, not have");
             return Poll::Pending;
         }
@@ -471,5 +506,58 @@ impl FileStream {
 
     pub fn len(&self) -> u64 {
         self.file_len
+    }
+}
+
+#[cfg(test)]
+mod stall_wake_tests {
+    use super::*;
+
+    fn now_ms() -> u64 {
+        std::time::SystemTime::now()
+            .duration_since(std::time::UNIX_EPOCH)
+            .unwrap()
+            .as_millis() as u64
+    }
+
+    // A stalled stream must be able to wake peers waiting out their backoff,
+    // so a missing piece held by a sleeping peer does not stall playback.
+    #[tokio::test]
+    async fn notify_stall_wakes_registered_waiters() {
+        let ts = TorrentStreams::default();
+        let notified = ts.stall_changed.notified();
+        tokio::pin!(notified);
+        notified.as_mut().enable();
+
+        ts.notify_stall();
+
+        tokio::time::timeout(std::time::Duration::from_secs(1), &mut notified)
+            .await
+            .expect("stall notify must wake the waiter");
+    }
+
+    // Rapid stall notifications must be throttled: repeated wakes would turn
+    // dead peers into a reconnect storm.
+    #[tokio::test]
+    async fn notify_stall_is_throttled() {
+        let ts = TorrentStreams::default();
+        ts.notify_stall();
+
+        let notified = ts.stall_changed.notified();
+        tokio::pin!(notified);
+        notified.as_mut().enable();
+
+        // Second call inside the throttle window must not wake anyone.
+        ts.notify_stall();
+        let res = tokio::time::timeout(std::time::Duration::from_millis(200), &mut notified).await;
+        assert!(res.is_err(), "stall notify must be throttled inside the window");
+
+        // After the window expires, notify works again.
+        ts.last_stall_wake_ms
+            .store(now_ms() - 10_000, Ordering::Relaxed);
+        ts.notify_stall();
+        tokio::time::timeout(std::time::Duration::from_secs(1), &mut notified)
+            .await
+            .expect("stall notify must wake after the throttle window");
     }
 }
