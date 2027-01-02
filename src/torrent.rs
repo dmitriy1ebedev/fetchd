@@ -55,6 +55,27 @@ fn dl_bps_from_env() -> Option<std::num::NonZeroU32> {
     parse_download_bps(std::env::var("FETCHD_DL_BPS").ok().as_deref())
 }
 
+/// TorrServer parity (UploadRateLimit): session-level upload cap. Same
+/// parse semantics as the download cap. FETCHD_UL_BPS (bytes/sec; off by
+/// default — upload throttling only matters when sharing).
+pub(crate) fn ul_bps_from_env() -> Option<std::num::NonZeroU32> {
+    parse_download_bps(std::env::var("FETCHD_UL_BPS").ok().as_deref())
+}
+
+/// TorrServer parity (ConnectionsLimit, default 25 there): cap on peer
+/// connections per session. FETCHD_PEER_LIMIT (count; "0"/invalid/unset =
+/// unlimited, librqbit default). Lower caps cut needless connects on huge
+/// swarms; the stream pieces are unaffected (librqbit schedules by priority).
+pub(crate) fn peer_limit_from_env() -> Option<usize> {
+    match std::env::var("FETCHD_PEER_LIMIT").ok().as_deref() {
+        Some(v) => {
+            let n: usize = v.trim().parse().ok()?;
+            (n > 0).then_some(n)
+        }
+        None => None,
+    }
+}
+
 /// Public trackers announced for EVERY torrent, mirroring TorrServer's
 /// default retracker behaviour (settings/btsets.go: RetrackersMode=1 appends
 /// the ngosang/trackerslist "best" list). Without them, magnet-only adds rely
@@ -192,8 +213,11 @@ impl TorrentCore {
                 // second env knob nobody asked for).
                 ratelimits: librqbit::limits::LimitsConfig {
                     download_bps: dl_bps_from_env(),
+                    upload_bps: ul_bps_from_env(),
                     ..Default::default()
                 },
+                // TorrServer parity (ConnectionsLimit): peer-connection cap.
+                peer_limit: peer_limit_from_env(),
                 ..Default::default()
             },
         )
@@ -409,6 +433,49 @@ mod tests {
         assert_eq!(limits.download_bps, std::num::NonZeroU32::new(1024));
         assert_eq!(limits.upload_bps, None);
         unset();
+    }
+
+    /// Env overrides for the retracker list: disable switch and additions.
+    #[test]
+    fn tuning_knobs_from_env() {
+        // Upload cap: same semantics as the download cap (TorrServer parity).
+        unsafe { std::env::remove_var("FETCHD_UL_BPS") };
+        assert!(ul_bps_from_env().is_none());
+        unsafe { std::env::set_var("FETCHD_UL_BPS", "0") };
+        assert!(ul_bps_from_env().is_none());
+        unsafe { std::env::set_var("FETCHD_UL_BPS", "4096") };
+        assert_eq!(ul_bps_from_env(), std::num::NonZeroU32::new(4096));
+        unsafe { std::env::set_var("FETCHD_UL_BPS", "bad") };
+        assert!(ul_bps_from_env().is_none());
+        unsafe { std::env::remove_var("FETCHD_UL_BPS") };
+        // Peer limit: positive count; 0/invalid/unset = unlimited.
+        unsafe { std::env::remove_var("FETCHD_PEER_LIMIT") };
+        assert!(peer_limit_from_env().is_none());
+        unsafe { std::env::set_var("FETCHD_PEER_LIMIT", "25") };
+        assert_eq!(peer_limit_from_env(), Some(25));
+        unsafe { std::env::set_var("FETCHD_PEER_LIMIT", "0") };
+        assert!(peer_limit_from_env().is_none());
+        unsafe { std::env::set_var("FETCHD_PEER_LIMIT", "-1") };
+        assert!(peer_limit_from_env().is_none());
+        unsafe { std::env::set_var("FETCHD_PEER_LIMIT", "junk") };
+        assert!(peer_limit_from_env().is_none());
+        unsafe { std::env::remove_var("FETCHD_PEER_LIMIT") };
+        // Propagation: both caps land in the session LimitsConfig.
+        unsafe {
+            std::env::set_var("FETCHD_DL_BPS", "1024");
+            std::env::set_var("FETCHD_UL_BPS", "2048");
+        }
+        let limits = librqbit::limits::LimitsConfig {
+            download_bps: dl_bps_from_env(),
+            upload_bps: ul_bps_from_env(),
+            ..Default::default()
+        };
+        assert_eq!(limits.download_bps, std::num::NonZeroU32::new(1024));
+        assert_eq!(limits.upload_bps, std::num::NonZeroU32::new(2048));
+        unsafe {
+            std::env::remove_var("FETCHD_DL_BPS");
+            std::env::remove_var("FETCHD_UL_BPS");
+        }
     }
 
     /// Env overrides for the retracker list: disable switch and additions.

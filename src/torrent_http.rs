@@ -47,6 +47,8 @@ struct Media {
     seeding: Arc<std::sync::Mutex<HashSet<String>>>,
     /// Explicit delete-files override (tests); None = read FETCHD_DELETE_FILES.
     delete_files: Option<bool>,
+    /// Explicit read-only override (tests); None = read FETCHD_READ_ONLY.
+    read_only: Option<bool>,
     /// Daemon state dir for tracker account cookie files; None disables
     /// authenticated tracker imports (docs/tracker-accounts.md).
     state_dir: Option<std::path::PathBuf>,
@@ -595,11 +597,46 @@ impl futures_util::Stream for TrackedStream {
         }
     }
 }
+/// TorrServer parity: global session-level upload cap and peer-connection
+/// limit. Env knobs shared with the download cap via torrent.rs.
+
+/// TorrServer `--max-size` parity: reject streams of files larger than
+/// FETCHD_MAX_SIZE bytes (403, same as stream.go:83). Guard for capped
+/// installs; unset/0/invalid = unlimited.
+fn max_size_from_env() -> Option<u64> {
+    let v = std::env::var("FETCHD_MAX_SIZE").ok()?;
+    let n: u64 = v.trim().parse().ok()?;
+    (n > 0).then_some(n)
+}
+
+/// TorrServer parity (read-only mode): with FETCHD_READ_ONLY=1 the API
+/// refuses every mutation (add/set/wipe/rem/upload/import/viewed-set);
+/// reads (list/get/retention/orphans/viewed-list/cache) stay open. For
+/// installs where the box must never change its own library.
+fn read_only_from_env() -> bool {
+    std::env::var("FETCHD_READ_ONLY")
+        .ok()
+        .as_deref()
+        .is_some_and(|v| v.trim() == "1")
+}
+
+fn read_only_response() -> Response {
+    error(StatusCode::FORBIDDEN, "read-only mode")
+}
+
+/// Read-only check with the test-override field taking precedence over env.
+fn is_read_only(s: &Media) -> bool {
+    s.read_only.unwrap_or_else(read_only_from_env)
+}
+
 async fn upload(
     State(s): State<Media>,
     Query(q): Query<HashMap<String, String>>,
     mut multipart: axum::extract::Multipart,
 ) -> Response {
+    if is_read_only(&s) {
+        return read_only_response();
+    }
     let seed = q
         .get("seed")
         .map(|v| v == "1" || v == "true")
@@ -645,6 +682,13 @@ async fn upload(
     }
 }
 async fn torrents(State(s): State<Media>, CompatJson(r): CompatJson<Request>) -> Response {
+    let mutation = match r.action.as_str() {
+        "set" | "wipe" | "rem" | "drop" | "add" | "clean_orphans" => true,
+        _ => false,
+    };
+    if mutation && is_read_only(&s) {
+        return read_only_response();
+    }
     match r.action.as_str() {
         "list" => {
             let titles = s.titles.lock().unwrap_or_else(|e| e.into_inner()).clone();
@@ -904,6 +948,9 @@ async fn torrent_import(
     State(s): State<Media>,
     CompatJson(r): CompatJson<ImportRequest>,
 ) -> Response {
+    if is_read_only(&s) {
+        return read_only_response();
+    }
     let Some(state_dir) = s.state_dir.as_ref() else {
         return error(StatusCode::NOT_IMPLEMENTED, "tracker accounts unavailable");
     };
@@ -1172,6 +1219,26 @@ fn range(raw: Option<&str>, len: u64) -> Option<(u64, u64, bool)> {
 /// Prebuffer size in bytes for a stream of `count` bytes; 0 disables it.
 /// Skipped entirely when the file is already fully on disk (local-speed
 /// reads need no warm-up) or when FETCHD_STREAM_PREBUFFER_MB=0.
+/// TTFB cap for the cold-start prebuffer (owner 2027-01-02, LG TV: first
+/// frame slower than TorrServer on a cold file). Blocking gather stops at
+/// FETCHD_STREAM_START_MB (default 2); the rest of the window is covered by
+/// read-ahead while the player buffers. "0" = no cap (block for the full
+/// FETCHD_STREAM_PREBUFFER_MB, the pre-2027-01-02 behavior).
+fn prebuffer_target_mb(mb: u64) -> u64 {
+    let start_mb: u64 = match std::env::var("FETCHD_STREAM_START_MB").ok().as_deref() {
+        None => 2,
+        Some(v) => match v.trim() {
+            "" => 2,
+            s => match s.parse::<u64>() {
+                Ok(0) => u64::MAX,
+                Ok(n) => n,
+                Err(_) => 2,
+            },
+        },
+    };
+    mb.min(start_mb)
+}
+
 fn prebuffer_want(h: &ManagedTorrent, count: u64) -> usize {
     let mb: u64 = std::env::var("FETCHD_STREAM_PREBUFFER_MB")
         .ok()
@@ -1184,7 +1251,7 @@ fn prebuffer_want(h: &ManagedTorrent, count: u64) -> usize {
     if st.total_bytes > 0 && st.progress_bytes >= st.total_bytes {
         return 0;
     }
-    (mb.saturating_mul(1024 * 1024) as usize).min(count as usize)
+    (prebuffer_target_mb(mb).saturating_mul(1024 * 1024) as usize).min(count as usize)
 }
 
 /// Deadline for the cold-start prebuffer; FETCHD_STREAM_PREBUFFER_TIMEOUT_SECS
@@ -1240,6 +1307,16 @@ async fn serve(s: Media, hash: String, index: usize, headers: HeaderMap) -> Resp
     else {
         return StatusCode::NOT_FOUND.into_response();
     };
+    // TorrServer `--max-size` parity: refuse oversized files before serving.
+    if let Some(max) = max_size_from_env()
+        && len > max
+    {
+        return (
+            StatusCode::FORBIDDEN,
+            Json(json!({"error":"file larger than max size"})),
+        )
+            .into_response();
+    }
     // Watched-file priority: restrict background downloading to the file
     // being streamed so a 4K episode is not diluted by the rest of the
     // pack (owner bug 2027-01-01: stalls while the whole pack downloads
@@ -1278,11 +1355,13 @@ async fn serve(s: Media, hash: String, index: usize, headers: HeaderMap) -> Resp
     else {
         return StatusCode::SERVICE_UNAVAILABLE.into_response();
     };
-    // Cold-start prebuffer (TorrServer parity): gather the first chunk of
-    // the stream into memory before answering, so a poor swarm does not
-    // stall the player's first byte. Degrades on deadline/EOF/error and is
-    // skipped for fully downloaded files. Env: FETCHD_STREAM_PREBUFFER_MB
-    // (default 25, 0 disables), FETCHD_STREAM_PREBUFFER_TIMEOUT_SECS (30).
+    // Cold-start prebuffer (TorrServer parity): gather a small first slice
+    // of the stream into memory before answering, so a poor swarm does not
+    // stall the player's first byte, while keeping time-to-first-byte short
+    // (FETCHD_STREAM_START_MB, default 2; owner 2027-01-02). Degrades on
+    // deadline/EOF/error and is skipped for fully downloaded files. Env:
+    // FETCHD_STREAM_PREBUFFER_MB (ceiling, default 25, 0 disables),
+    // FETCHD_STREAM_PREBUFFER_TIMEOUT_SECS (30).
     let pre: Vec<u8> = if want == 0 {
         Vec::new()
     } else {
@@ -1517,6 +1596,9 @@ async fn viewed(State(s): State<Media>, CompatJson(r): CompatJson<ViewedRequest>
     let mut guard = s.viewed.lock().await;
     match r.action.as_str() {
         "set" => {
+            if is_read_only(&s) {
+                return read_only_response();
+            }
             let (Some(hash), Some(file_index)) = (r.hash, r.file_index) else {
                 return error(StatusCode::BAD_REQUEST, "hash and file_index required");
             };
@@ -1535,6 +1617,9 @@ async fn viewed(State(s): State<Media>, CompatJson(r): CompatJson<ViewedRequest>
             persist_viewed(&s, &guard);
         }
         "rem" => {
+            if is_read_only(&s) {
+                return read_only_response();
+            }
             if let Some(hash) = r.hash {
                 guard.retain(|e| e.hash != hash);
                 persist_viewed(&s, &guard);
@@ -1739,6 +1824,7 @@ pub fn router_with_state_dir(
         ttl: None,
         seeding: Default::default(),
         delete_files: None,
+        read_only: None,
         state_dir,
         viewed: viewed_store,
         viewed_path,
@@ -1929,6 +2015,7 @@ mod native_acceptance {
                 ttl: None,
                 seeding: Default::default(),
                 delete_files: None,
+                read_only: None,
                 state_dir: None,
                 viewed: Default::default(),
                 viewed_path: None,
@@ -2083,6 +2170,7 @@ mod add_link_etag_acceptance {
             ttl,
             seeding: Default::default(),
             delete_files,
+            read_only: None,
             state_dir: None,
             viewed: Default::default(),
             viewed_path: None,
@@ -2245,6 +2333,7 @@ mod add_link_etag_acceptance {
                 ttl: None,
                 seeding: Default::default(),
                 delete_files: None,
+                read_only: None,
                 state_dir: None,
                 viewed: Default::default(),
                 viewed_path: None,
@@ -3512,6 +3601,7 @@ mod tracker_import_acceptance {
             ttl: None,
             seeding: Default::default(),
             delete_files: None,
+            read_only: None,
             state_dir: Some(dir.path().to_path_buf()),
             viewed: Default::default(),
             viewed_path: None,
@@ -3529,6 +3619,7 @@ mod tracker_import_acceptance {
             ttl: None,
             seeding: Default::default(),
             delete_files: None,
+            read_only: None,
             state_dir: None,
             viewed: Default::default(),
             viewed_path: None,
@@ -3694,6 +3785,7 @@ mod play_ttfb_bench {
                 ttl: None,
                 seeding: Default::default(),
                 delete_files: None,
+                read_only: None,
                 state_dir: None,
                 viewed: Default::default(),
                 viewed_path: None,
@@ -3802,6 +3894,7 @@ mod seeding_acceptance {
                 ttl: None,
                 seeding: Default::default(),
                 delete_files: None,
+                read_only: None,
                 state_dir: None,
                 viewed: Default::default(),
                 viewed_path: None,
@@ -3953,6 +4046,7 @@ mod multi_file_selection_acceptance {
                 ttl: None,
                 seeding: Default::default(),
                 delete_files: None,
+                read_only: None,
                 state_dir: None,
                 viewed: Default::default(),
                 viewed_path: None,
@@ -4094,6 +4188,87 @@ mod torrserver_compat_acceptance {
         let v: Value = serde_json::from_slice(&raw)?;
         assert_eq!(v["service"], "fetchd");
         assert_eq!(v["status"], "ok");
+        Ok(())
+    }
+
+    /// Env knobs for the TorrServer parity caps: max-size parse and the
+    /// read-only switch share one env mechanism as the rate/peer knobs.
+    #[test]
+    fn max_size_and_read_only_from_env() {
+        unsafe { std::env::remove_var("FETCHD_MAX_SIZE") };
+        assert!(max_size_from_env().is_none());
+        unsafe { std::env::set_var("FETCHD_MAX_SIZE", "0") };
+        assert!(max_size_from_env().is_none());
+        unsafe { std::env::set_var("FETCHD_MAX_SIZE", "junk") };
+        assert!(max_size_from_env().is_none());
+        unsafe { std::env::set_var("FETCHD_MAX_SIZE", "1048576") };
+        assert_eq!(max_size_from_env(), Some(1048576));
+        unsafe { std::env::remove_var("FETCHD_MAX_SIZE") };
+
+        unsafe { std::env::remove_var("FETCHD_READ_ONLY") };
+        assert!(!read_only_from_env());
+        unsafe { std::env::set_var("FETCHD_READ_ONLY", "0") };
+        assert!(!read_only_from_env());
+        unsafe { std::env::set_var("FETCHD_READ_ONLY", "1") };
+        assert!(read_only_from_env());
+        unsafe { std::env::remove_var("FETCHD_READ_ONLY") };
+        assert!(!read_only_from_env());
+    }
+
+    /// Read-only mode refuses mutations but keeps reads (TorrServer parity).
+    #[tokio::test(flavor = "multi_thread", worker_threads = 4)]
+    async fn read_only_blocks_mutations_allows_reads() -> anyhow::Result<()> {
+        // Test-only loopback allowlist, same mechanism as other add tests.
+        unsafe {
+            std::env::set_var("FETCHD_ALLOWED_SOURCE_HOSTS", "127.0.0.1");
+            std::env::remove_var("FETCHD_NETWORK_MODE");
+        }
+        let data: Vec<u8> = (0..512u32)
+            .flat_map(|i| Sha256::digest(i.to_le_bytes()))
+            .take(2048)
+            .collect();
+        let meta = fixture(&data, 512).await?;
+        let client = tempfile::tempdir()?;
+        let core = Arc::new(TorrentCore::new(client.path().join("core")).await?);
+        // Read-only via the Media override field, NOT env: env is
+        // process-global and parallel tests would see the mode too.
+        let st = Media {
+            core,
+            entries: Default::default(),
+            pending: Default::default(),
+            activity: Default::default(),
+            titles: Default::default(),
+            ttl: None,
+            seeding: Default::default(),
+            delete_files: None,
+            read_only: Some(true),
+            state_dir: None,
+            viewed: Default::default(),
+            viewed_path: None,
+        };
+        let app = Router::new()
+            .route("/torrents", post(torrents))
+            .with_state(st.clone());
+        // add refused with 403 (TorrServer stream.go:83 parity code).
+        let (addr, srv) = one_shot_http_server(meta).await?;
+        let (status, _) = post_torrents(
+            &app,
+            json!({"action":"add","link":format!("http://{addr}/fixture.torrent")}),
+        )
+        .await?;
+        assert_eq!(
+            status,
+            StatusCode::FORBIDDEN,
+            "add refused in read-only mode"
+        );
+        srv.abort();
+        // wipe is refused before touching the store.
+        let (status, _) = post_torrents(&app, json!({"action":"wipe"})).await?;
+        assert_eq!(status, StatusCode::FORBIDDEN);
+        // reads stay open.
+        let (status, v) = post_torrents(&app, json!({"action":"list"})).await?;
+        assert_eq!(status, StatusCode::OK);
+        assert!(v.as_array().is_some(), "list returns the array");
         Ok(())
     }
 
@@ -4964,6 +5139,7 @@ mod m3u_playlist_acceptance {
             ttl: None,
             seeding: Default::default(),
             delete_files: None,
+            read_only: None,
             state_dir: None,
             viewed: Arc::new(tokio::sync::Mutex::new(viewed)),
             viewed_path: None,
@@ -5199,6 +5375,7 @@ mod seek_aware_priority_acceptance {
                 ttl: None,
                 seeding: Default::default(),
                 delete_files: None,
+                read_only: None,
                 state_dir: None,
                 viewed: Default::default(),
                 viewed_path: None,
@@ -5277,6 +5454,7 @@ mod seek_aware_priority_acceptance {
                 ttl: None,
                 seeding: Default::default(),
                 delete_files: None,
+                read_only: None,
                 state_dir: None,
                 viewed: Default::default(),
                 viewed_path: None,
@@ -5407,6 +5585,21 @@ mod prebuffer_acceptance {
         }
     }
 
+    /// TTFB cap: blocking prebuffer shrinks to FETCHD_STREAM_START_MB;
+    /// "0" restores the full-ceiling behavior (owner 2027-01-02).
+    #[test]
+    fn prebuffer_target_mb_ttfb_cap() {
+        unsafe { std::env::remove_var("FETCHD_STREAM_START_MB") };
+        assert_eq!(prebuffer_target_mb(25), 2);
+        unsafe { std::env::set_var("FETCHD_STREAM_START_MB", "4") };
+        assert_eq!(prebuffer_target_mb(25), 4);
+        unsafe { std::env::set_var("FETCHD_STREAM_START_MB", "0") };
+        assert_eq!(prebuffer_target_mb(25), 25, "0 = no cap");
+        unsafe { std::env::set_var("FETCHD_STREAM_START_MB", "junk") };
+        assert_eq!(prebuffer_target_mb(25), 2, "invalid = default 2");
+        unsafe { std::env::remove_var("FETCHD_STREAM_START_MB") };
+    }
+
     #[tokio::test]
     async fn fill_prebuffer_returns_wanted_bytes() {
         let mut r = ChunkReader {
@@ -5499,6 +5692,7 @@ mod prebuffer_acceptance {
             ttl: None,
             seeding: Default::default(),
             delete_files: None,
+            read_only: None,
             state_dir: None,
             viewed: Default::default(),
             viewed_path: None,
