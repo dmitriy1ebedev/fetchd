@@ -108,6 +108,11 @@ where
 pub struct PieceTracker {
     chunks: ChunkTracker,
     inflight: HashMap<ValidPieceIndex, InflightPiece>,
+    /// Owner optimization 2027-01-02: while a reader is active, at most this
+    /// many outside-band (background) pieces may be in flight at once. Bulk
+    /// downloads then drip instead of saturating peers and bandwidth while
+    /// the stream is served. `None` = unlimited (default).
+    background_inflight_cap: Option<usize>,
 }
 
 impl PieceTracker {
@@ -118,7 +123,14 @@ impl PieceTracker {
         Self {
             chunks,
             inflight: HashMap::new(),
+            background_inflight_cap: None,
         }
+    }
+
+    /// Cap concurrent background (outside-band) pieces while a reader is
+    /// active. `None` removes the cap (unlimited background downloads).
+    pub fn set_background_inflight_cap(&mut self, cap: Option<usize>) {
+        self.background_inflight_cap = cap;
     }
 
     /// Read-only access to the underlying ChunkTracker.
@@ -205,6 +217,21 @@ impl PieceTracker {
             for piece in &queued {
                 if piece.get() >= lo && piece.get() <= hi && (req.peer_has_piece)(*piece) {
                     return self.reserve_piece(*piece, req.peer);
+                }
+            }
+
+            // Background throttle: once the band is exhausted, refuse new
+            // outside-band reservations while the cap of concurrent background
+            // pieces is reached. The peer simply waits; completing pieces free
+            // slots. Stream/band pieces above are never gated.
+            if let Some(cap) = self.background_inflight_cap {
+                let bg_inflight = self
+                    .inflight
+                    .keys()
+                    .filter(|p| p.get() < lo || p.get() > hi)
+                    .count();
+                if bg_inflight >= cap {
+                    return AcquireResult::NoneAvailable;
                 }
             }
         }
@@ -636,6 +663,70 @@ mod tests {
             }
             _ => panic!("Expected Reserved, got {:?}", result),
         }
+    }
+
+    /// Owner optimization 2027-01-02: while a reader is active, throttle
+    /// background (outside-band) downloads by capping how many background
+    /// pieces may be in flight at once, so bulk traffic does not saturate
+    /// peers and bandwidth while the stream is served. Band pieces are never
+    /// gated; `None` (default) keeps unlimited background work.
+    #[test]
+    fn background_inflight_cap_gates_background_only() {
+        let chunks = make_test_chunk_tracker(20);
+        let mut tracker = PieceTracker::new(chunks);
+        tracker.set_background_inflight_cap(Some(2));
+
+        let file_infos = make_test_file_infos(20);
+        let file_priorities = make_default_file_priorities(&file_infos);
+        let lengths = Lengths::new(16384u64 * 20, 16384).unwrap();
+        let band_start = lengths.validate_piece_index(5).unwrap();
+        let band_end = lengths.validate_piece_index(8).unwrap();
+
+        let acquire = |tracker: &mut PieceTracker, id: u8, has: fn(ValidPieceIndex) -> bool| {
+            tracker.acquire_piece_with_background(
+                AcquireRequest {
+                    peer: peer(id),
+                    peer_avg_time: None,
+                    priority_pieces: std::iter::empty(),
+                    band: Some((band_start, band_end)),
+                    file_priorities: &file_priorities,
+                    file_infos: &file_infos,
+                    peer_has_piece: has,
+                    can_steal: |_| true,
+                },
+                true,
+            )
+        };
+
+        // Two background peers fill the cap (pieces 0 and 1, outside the band).
+        assert!(matches!(
+            acquire(&mut tracker, 1, |p| p.get() == 0),
+            AcquireResult::Reserved(p) if p.get() == 0
+        ));
+        assert!(matches!(
+            acquire(&mut tracker, 2, |p| p.get() == 1),
+            AcquireResult::Reserved(p) if p.get() == 1
+        ));
+
+        // A third background peer is gated: no background slot left.
+        assert!(matches!(
+            acquire(&mut tracker, 3, |p| p.get() == 2),
+            AcquireResult::NoneAvailable
+        ));
+
+        // Band pieces are never gated: an in-band piece is still reserved.
+        assert!(matches!(
+            acquire(&mut tracker, 4, |p| p.get() == 6),
+            AcquireResult::Reserved(p) if p.get() == 6
+        ));
+
+        // Completing a background piece frees a slot for the next one.
+        let freed = tracker.take_inflight(lengths.validate_piece_index(0).unwrap());
+        assert!(freed.is_some());
+        assert!(matches!(
+            acquire(&mut tracker, 5, |p| p.get() == 2),
+            AcquireResult::Reserved(p) if p.get() == 2
+        ));
     }
 
     #[test]

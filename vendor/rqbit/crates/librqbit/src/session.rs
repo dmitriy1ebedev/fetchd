@@ -279,6 +279,13 @@ pub struct AddTorrentOptions {
     #[serde(default)]
     pub allow_background_download: Option<bool>,
 
+    /// Owner optimization 2027-01-02: while a reader is active, cap the number
+    /// of concurrent background (outside-band) pieces in flight, so bulk
+    /// traffic drips instead of competing with the stream. None = unlimited
+    /// background downloading (default).
+    #[serde(default)]
+    pub background_inflight_cap: Option<usize>,
+
     /// Force a refresh interval for polling trackers.
     pub force_tracker_interval: Option<Duration>,
 
@@ -1377,6 +1384,7 @@ impl Session {
                     allow_background_download: AtomicBool::new(
                         opts.allow_background_download.unwrap_or(true),
                     ),
+                    background_inflight_cap: opts.background_inflight_cap,
                     allow_overwrite: opts.overwrite,
                     output_folder,
                     ratelimits: opts.ratelimits,

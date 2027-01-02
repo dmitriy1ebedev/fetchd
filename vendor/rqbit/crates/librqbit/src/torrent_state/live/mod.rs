@@ -277,7 +277,12 @@ impl TorrentStateLive {
                 live_outgoing_peers: Default::default(),
             },
             _locked: RwLock::new(TorrentStateLocked {
-                pieces: Some(PieceTracker::new(paused.chunk_tracker)),
+                pieces: {
+                    let mut tracker = PieceTracker::new(paused.chunk_tracker);
+                    tracker
+                        .set_background_inflight_cap(paused.shared.options.background_inflight_cap);
+                    Some(tracker)
+                },
                 file_priorities,
                 fatal_errors_tx: Some(fatal_errors_tx),
                 unflushed_bitv_bytes: 0,

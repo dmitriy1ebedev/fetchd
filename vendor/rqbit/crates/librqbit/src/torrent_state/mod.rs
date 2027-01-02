@@ -119,6 +119,9 @@ pub(crate) struct ManagedTorrentOptions {
     /// restricts new piece reservations to active stream windows and stops
     /// background downloading of the rest of a multi-file pack.
     pub allow_background_download: AtomicBool,
+    /// Cap on concurrent background (outside-band) pieces while a reader is
+    /// active (fetchd 2027-01-02). None = unlimited background work.
+    pub background_inflight_cap: Option<usize>,
     pub allow_overwrite: bool,
     pub output_folder: PathBuf,
     pub ratelimits: LimitsConfig,

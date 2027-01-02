@@ -18,6 +18,20 @@ fn stream_window_enabled() -> bool {
     std::env::var("FETCHD_STREAM_WINDOW").ok().as_deref() == Some("1")
 }
 
+/// Background throttle while streaming (owner 2027-01-02): while a reader is
+/// active, at most this many background (outside the reader band) pieces may
+/// be in flight, so bulk traffic for the rest of the pack drips instead of
+/// competing with the stream for peers and bandwidth. Default 8; the cap is
+/// inactive when no reader is active. FETCHD_BG_INFLIGHT_CAP=0 disables it
+/// (unlimited background, legacy behaviour).
+fn bg_inflight_cap() -> Option<usize> {
+    match std::env::var("FETCHD_BG_INFLIGHT_CAP").ok().as_deref() {
+        Some("0") => None,
+        Some(v) => v.parse::<usize>().ok().filter(|n| *n > 0),
+        None => Some(8),
+    }
+}
+
 /// Public trackers announced for EVERY torrent, mirroring TorrServer's
 /// default retracker behaviour (settings/btsets.go: RetrackersMode=1 appends
 /// the ngosang/trackerslist "best" list). Without them, magnet-only adds rely
@@ -213,6 +227,7 @@ impl TorrentCore {
                 source,
                 Some(AddTorrentOptions {
                     overwrite,
+                    background_inflight_cap: bg_inflight_cap(),
                     #[cfg(test)]
                     initial_peers: Some(self.initial_test_peers.clone()),
                     ..Default::default()
