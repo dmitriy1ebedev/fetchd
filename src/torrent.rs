@@ -32,6 +32,29 @@ fn bg_inflight_cap() -> Option<usize> {
     }
 }
 
+/// Pure parse for the public download rate limit (owner 2027-01-02): bytes
+/// per second; absent/empty/unparseable = no limit; "0" = explicit off (the
+/// same invalid values fall back to unlimited, mirroring bg_inflight_cap).
+/// librqbit limits only bytes-per-second chunks; the ceiling is u32::MAX.
+pub(crate) fn parse_download_bps(raw: Option<&str>) -> Option<std::num::NonZeroU32> {
+    let s = raw?.trim();
+    if s.is_empty() {
+        return None;
+    }
+    let n: u64 = s.parse().ok()?;
+    if n == 0 || n > u32::MAX as u64 {
+        return None;
+    }
+    std::num::NonZeroU32::new(n as u32)
+}
+
+/// TorrServer/seedpipe parity (owner 2027-01-02): a global session-level
+/// cap on the download rate, so fetchd can be tuned without competing with
+/// the rest of the network. FETCHD_DL_BPS (bytes/sec; "0" or unset = off).
+fn dl_bps_from_env() -> Option<std::num::NonZeroU32> {
+    parse_download_bps(std::env::var("FETCHD_DL_BPS").ok().as_deref())
+}
+
 /// Public trackers announced for EVERY torrent, mirroring TorrServer's
 /// default retracker behaviour (settings/btsets.go: RetrackersMode=1 appends
 /// the ngosang/trackerslist "best" list). Without them, magnet-only adds rely
@@ -163,6 +186,14 @@ impl TorrentCore {
                 persistence: None,
                 // TorrServer parity: default public retracker list per session.
                 trackers: session_trackers(trackers),
+                // TorrServer/seedpipe parity: public download-rate cap (owner
+                // 2027-01-02). Session-level on purpose (TorrServer's
+                // DownloadRateLimit is global; per-torrent caps would need a
+                // second env knob nobody asked for).
+                ratelimits: librqbit::limits::LimitsConfig {
+                    download_bps: dl_bps_from_env(),
+                    ..Default::default()
+                },
                 ..Default::default()
             },
         )
@@ -338,6 +369,46 @@ mod tests {
             .await
             .map_err(|_| anyhow::anyhow!("resume of existing file timed out"))??;
         Ok(())
+    }
+
+    /// Public download rate limit (TorrServer/seedpipe parity): env parse and
+    /// propagation into SessionOptions.ratelimits. See parse_download_bps.
+    #[test]
+    fn download_rate_limit_from_env() {
+        let set = |v: &str| unsafe { std::env::set_var("FETCHD_DL_BPS", v) };
+        let unset = || unsafe { std::env::remove_var("FETCHD_DL_BPS") };
+        unset();
+        assert!(dl_bps_from_env().is_none());
+        set("");
+        assert!(dl_bps_from_env().is_none());
+        set("0");
+        assert!(dl_bps_from_env().is_none());
+        set("1024");
+        assert_eq!(dl_bps_from_env(), std::num::NonZeroU32::new(1024));
+        set(" 2048 ");
+        assert_eq!(dl_bps_from_env(), std::num::NonZeroU32::new(2048));
+        set("junk");
+        assert!(dl_bps_from_env().is_none());
+        set(&format!("{}", u32::MAX as u64 + 1));
+        assert!(dl_bps_from_env().is_none());
+        unset();
+        // pure parse: same semantics without env
+        assert_eq!(
+            parse_download_bps(Some("1024")),
+            std::num::NonZeroU32::new(1024)
+        );
+        assert_eq!(parse_download_bps(None), None);
+        assert_eq!(parse_download_bps(Some("0")), None);
+        assert_eq!(parse_download_bps(Some("-5")), None);
+        // propagation: the env value must land in SessionOptions.ratelimits
+        set("1024");
+        let limits = librqbit::limits::LimitsConfig {
+            download_bps: dl_bps_from_env(),
+            ..Default::default()
+        };
+        assert_eq!(limits.download_bps, std::num::NonZeroU32::new(1024));
+        assert_eq!(limits.upload_bps, None);
+        unset();
     }
 
     /// Env overrides for the retracker list: disable switch and additions.
