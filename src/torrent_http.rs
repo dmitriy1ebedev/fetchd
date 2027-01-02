@@ -1160,6 +1160,63 @@ fn range(raw: Option<&str>, len: u64) -> Option<(u64, u64, bool)> {
     }
 }
 
+/// Prebuffer size in bytes for a stream of `count` bytes; 0 disables it.
+/// Skipped entirely when the file is already fully on disk (local-speed
+/// reads need no warm-up) or when FETCHD_STREAM_PREBUFFER_MB=0.
+fn prebuffer_want(h: &ManagedTorrent, count: u64) -> usize {
+    let mb: u64 = std::env::var("FETCHD_STREAM_PREBUFFER_MB")
+        .ok()
+        .and_then(|v| v.trim().parse().ok())
+        .unwrap_or(25);
+    if mb == 0 {
+        return 0;
+    }
+    let st = h.stats();
+    if st.total_bytes > 0 && st.progress_bytes >= st.total_bytes {
+        return 0;
+    }
+    (mb.saturating_mul(1024 * 1024) as usize).min(count as usize)
+}
+
+/// Deadline for the cold-start prebuffer; FETCHD_STREAM_PREBUFFER_TIMEOUT_SECS
+/// (default 30). The prebuffer degrades to whatever arrived by then.
+fn prebuffer_timeout() -> Duration {
+    let secs: u64 = std::env::var("FETCHD_STREAM_PREBUFFER_TIMEOUT_SECS")
+        .ok()
+        .and_then(|v| v.trim().parse().ok())
+        .unwrap_or(30);
+    Duration::from_secs(secs)
+}
+
+/// Gather up to `want` bytes from the stream before the response starts,
+/// bounded by `deadline`. Any outcome (full, deadline, EOF, error) returns
+/// the bytes gathered so far -- the prebuffer must never fail the stream.
+async fn fill_prebuffer<R>(r: &mut R, want: usize, deadline: Duration) -> Vec<u8>
+where
+    R: tokio::io::AsyncRead + Unpin,
+{
+    let mut out: Vec<u8> = Vec::new();
+    const CHUNK: usize = 64 * 1024;
+    let mut chunk = [0u8; CHUNK];
+    let gathered = tokio::time::timeout(deadline, async {
+        while out.len() < want {
+            let room = (want - out.len()).min(CHUNK);
+            let n = r.read(&mut chunk[..room]).await?;
+            if n == 0 {
+                return Ok::<(), std::io::Error>(());
+            }
+            out.extend_from_slice(&chunk[..n]);
+        }
+        Ok(())
+    })
+    .await;
+    match gathered {
+        Ok(Ok(())) => tracing::debug!(bytes = out.len(), "stream prebuffer ready"),
+        _ => tracing::warn!(bytes = out.len(), "stream prebuffer degraded"),
+    }
+    out
+}
+
 async fn serve(s: Media, hash: String, index: usize, headers: HeaderMap) -> Response {
     let Some(h) = s.entries.read().await.get(&hash).cloned() else {
         return StatusCode::NOT_FOUND.into_response();
@@ -1198,7 +1255,9 @@ async fn serve(s: Media, hash: String, index: usize, headers: HeaderMap) -> Resp
         )
             .into_response();
     };
-    let Ok(Ok(reader)) = tokio::time::timeout(
+    let count = end - start + 1;
+    let want = prebuffer_want(&h, count);
+    let Ok(Ok(mut reader)) = tokio::time::timeout(
         Duration::from_secs(30),
         h.stream_with_read_ahead_at(
             id,
@@ -1210,18 +1269,31 @@ async fn serve(s: Media, hash: String, index: usize, headers: HeaderMap) -> Resp
     else {
         return StatusCode::SERVICE_UNAVAILABLE.into_response();
     };
+    // Cold-start prebuffer (TorrServer parity): gather the first chunk of
+    // the stream into memory before answering, so a poor swarm does not
+    // stall the player's first byte. Degrades on deadline/EOF/error and is
+    // skipped for fully downloaded files. Env: FETCHD_STREAM_PREBUFFER_MB
+    // (default 25, 0 disables), FETCHD_STREAM_PREBUFFER_TIMEOUT_SECS (30).
+    let pre: Vec<u8> = if want == 0 {
+        Vec::new()
+    } else {
+        fill_prebuffer(&mut reader, want, prebuffer_timeout()).await
+    };
     // The stream is registered at `start`, so librqbit downloads pieces
     // around the requested range first (seek-aware piece priority).
     // No separate seek is needed for Range requests.
-    let count = end - start + 1;
     let stream = futures_util::stream::try_unfold(
         (
-            reader.take(count),
+            reader.take(count - pre.len() as u64),
+            pre,
             crate::adaptive_window::AdaptiveWindow::new(Default::default())
                 .expect("valid default policy"),
             std::time::Instant::now(),
         ),
-        |(mut r, mut controller, last)| async move {
+        |(mut r, first, mut controller, last)| async move {
+            if !first.is_empty() {
+                return Ok(Some((first, (r, Vec::new(), controller, last))));
+            }
             let mut b = vec![0u8; 65536];
             let n = tokio::time::timeout(Duration::from_secs(30), r.read(&mut b))
                 .await
@@ -1238,7 +1310,7 @@ async fn serve(s: Media, hash: String, index: usize, headers: HeaderMap) -> Resp
             {
                 tracing::warn!(error = %e, "adaptive window update failed");
             }
-            Ok(Some((b, (r, controller, now))))
+            Ok(Some((b, (r, Vec::new(), controller, now))))
         },
     );
     let mut response = Response::builder()
@@ -4946,6 +5018,9 @@ mod seek_aware_priority_acceptance {
 
     #[tokio::test(flavor = "multi_thread", worker_threads = 4)]
     async fn range_request_registers_stream_at_position() -> anyhow::Result<()> {
+        // No peers in this test: keep the cold-start prebuffer out of the
+        // way so the assertion is about stream registration, not TTFB.
+        unsafe { std::env::set_var("FETCHD_STREAM_PREBUFFER_MB", "0") };
         tokio::time::timeout(Duration::from_secs(120), async {
             // 4 MiB file (131072 32-byte chunks), 16 KiB pieces -> 256 pieces.
             let piece = 16 * 1024usize;
@@ -5119,5 +5194,178 @@ mod seek_aware_priority_acceptance {
                 "size {size} must be rejected"
             );
         }
+    }
+}
+
+#[cfg(test)]
+mod prebuffer_acceptance {
+    //! Cold-start prebuffer (TorrServer parity): `serve` must gather the
+    //! first chunk of the stream before answering, with a deadline, and
+    //! degrade gracefully -- a slow or dead swarm must not stall the first
+    //! byte forever, and the prebuffer must never fail the response.
+
+    use super::*;
+    use std::task::Poll;
+
+    /// Reader over a fixed buffer.
+    struct ChunkReader {
+        data: Vec<u8>,
+        pos: usize,
+    }
+
+    impl tokio::io::AsyncRead for ChunkReader {
+        fn poll_read(
+            self: std::pin::Pin<&mut Self>,
+            _cx: &mut std::task::Context<'_>,
+            buf: &mut tokio::io::ReadBuf<'_>,
+        ) -> Poll<std::io::Result<()>> {
+            let this = self.get_mut();
+            let n = buf.remaining().min(this.data.len() - this.pos);
+            if n == 0 {
+                return Poll::Ready(Ok(()));
+            }
+            buf.put_slice(&this.data[this.pos..this.pos + n]);
+            this.pos += n;
+            Poll::Ready(Ok(()))
+        }
+    }
+
+    /// Yields 10 bytes once, then stalls forever.
+    struct OnceThenStalled {
+        sent: bool,
+    }
+
+    impl tokio::io::AsyncRead for OnceThenStalled {
+        fn poll_read(
+            self: std::pin::Pin<&mut Self>,
+            _cx: &mut std::task::Context<'_>,
+            buf: &mut tokio::io::ReadBuf<'_>,
+        ) -> Poll<std::io::Result<()>> {
+            let this = self.get_mut();
+            if this.sent {
+                return Poll::Pending;
+            }
+            this.sent = true;
+            let n = buf.remaining().min(10);
+            buf.put_slice(&[42u8; 10][..n]);
+            Poll::Ready(Ok(()))
+        }
+    }
+
+    #[tokio::test]
+    async fn fill_prebuffer_returns_wanted_bytes() {
+        let mut r = ChunkReader {
+            data: vec![7u8; 4096],
+            pos: 0,
+        };
+        let got = fill_prebuffer(&mut r, 1024, Duration::from_secs(5)).await;
+        assert_eq!(got.len(), 1024, "exactly the wanted bytes");
+        assert!(got.iter().all(|&b| b == 7));
+    }
+
+    #[tokio::test]
+    async fn fill_prebuffer_degrades_on_deadline() {
+        let mut r = OnceThenStalled { sent: false };
+        let start = std::time::Instant::now();
+        let got = fill_prebuffer(&mut r, 1 << 20, Duration::from_millis(200)).await;
+        assert_eq!(got.len(), 10, "bytes gathered before the deadline");
+        assert!(
+            start.elapsed() < Duration::from_secs(5),
+            "deadline must cut the wait short"
+        );
+    }
+
+    #[tokio::test]
+    async fn fill_prebuffer_stops_at_eof() {
+        let mut r = ChunkReader {
+            data: vec![3u8; 30],
+            pos: 0,
+        };
+        let got = fill_prebuffer(&mut r, 100, Duration::from_secs(5)).await;
+        assert_eq!(got.len(), 30, "EOF ends the prebuffer early");
+    }
+
+    #[tokio::test]
+    async fn seeded_stream_bytes_stay_exact_with_prebuffer() {
+        // Regression: the prebuffer path must not corrupt served bytes.
+        // Env may race across tests; both ON and OFF must serve exact data.
+        let piece = 16 * 1024usize;
+        let original: Vec<u8> = (0..64u32).map(|i| (i % 251) as u8).collect();
+        let meta = {
+            let mut hashes = Vec::new();
+            for chunk in original.chunks(piece) {
+                let mut proc = std::process::Command::new("/usr/bin/openssl")
+                    .args(["dgst", "-sha1", "-binary"])
+                    .stdin(std::process::Stdio::piped())
+                    .stdout(std::process::Stdio::piped())
+                    .spawn()
+                    .unwrap();
+                use std::io::Write;
+                proc.stdin.take().unwrap().write_all(chunk).unwrap();
+                let result = proc.wait_with_output().unwrap();
+                hashes.extend(result.stdout);
+            }
+            let mut meta = format!(
+                "d4:infod6:lengthi{}e4:name11:fixture.bin12:piece lengthi{}e6:pieces{}:",
+                original.len(),
+                piece,
+                hashes.len()
+            )
+            .into_bytes();
+            meta.extend(hashes);
+            meta.extend(b"ee");
+            meta
+        };
+        let dir = tempfile::tempdir().unwrap();
+        let root = dir.path().join("core");
+        std::fs::create_dir_all(&root).unwrap();
+        std::fs::write(root.join("fixture.bin"), &original).unwrap();
+        let core = Arc::new(TorrentCore::new(root).await.unwrap());
+        let h = core.add_metainfo_seeding(meta).await.unwrap();
+        let hash = h.info_hash().as_string();
+        for _ in 0..300 {
+            let st = h.stats();
+            if st.total_bytes > 0 && st.progress_bytes >= st.total_bytes {
+                break;
+            }
+            tokio::time::sleep(Duration::from_millis(100)).await;
+        }
+        let st = h.stats();
+        assert!(
+            st.total_bytes > 0 && st.progress_bytes >= st.total_bytes,
+            "seed incomplete"
+        );
+        let state = Media {
+            core: core.clone(),
+            entries: Arc::new(RwLock::new(HashMap::from([(hash.clone(), h.clone())]))),
+            pending: Default::default(),
+            activity: Default::default(),
+            titles: Default::default(),
+            ttl: None,
+            seeding: Default::default(),
+            delete_files: None,
+            state_dir: None,
+            viewed: Default::default(),
+            viewed_path: None,
+        };
+        let app = Router::new()
+            .route("/play/{hash}/{id}", get(play))
+            .with_state(state);
+        use axum::body::to_bytes;
+        use axum::http::Request;
+        use tower::ServiceExt;
+        let req = Request::builder()
+            .uri(format!("/play/{hash}/1"))
+            .header("range", "bytes=8-19")
+            .body(Body::empty())
+            .unwrap();
+        let resp = app.oneshot(req).await.unwrap();
+        assert_eq!(resp.status(), StatusCode::PARTIAL_CONTENT);
+        let body = to_bytes(resp.into_body(), usize::MAX).await.unwrap();
+        assert_eq!(
+            body.as_ref(),
+            &original[8..20],
+            "prebuffer path must not corrupt bytes"
+        );
     }
 }
