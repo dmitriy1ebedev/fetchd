@@ -6,7 +6,7 @@ use axum::{
     http::{HeaderMap, StatusCode},
     middleware::{self, Next},
     response::{IntoResponse, Response},
-    routing::{get, post},
+    routing::{MethodRouter, get, post},
 };
 use librqbit::ManagedTorrent;
 use serde::{Deserialize, de::DeserializeOwned};
@@ -1432,6 +1432,12 @@ async fn settings(CompatJson(r): CompatJson<SettingsRequest>) -> Response {
             "ReadAhead": 16 * 1024 * 1024,
         }))
         .into_response(),
+        // TorrServer accepts "set"/"def" (apply settings, restart services)
+        // with a bare 200 and no body. fetchd has no configurable knob those
+        // actions would change, so answer the same way instead of 400: Lampa's
+        // settings screen sends "set"/"def" through the same handler, and the
+        // 400 broke the TV handshake (owner blocker 2027-01-02).
+        "set" | "def" => StatusCode::OK.into_response(),
         _ => {
             // Diagnostics (2027-01-02): Lampa handshake failures arrive as 400s
             // with no detail in the access log; record what was actually sent.
@@ -1439,6 +1445,12 @@ async fn settings(CompatJson(r): CompatJson<SettingsRequest>) -> Response {
             error(StatusCode::BAD_REQUEST, "unsupported action")
         }
     }
+}
+
+/// TorrServer registers POST-only /torrents; axum answers other methods with
+/// 405 plain text. Compat clients expect the JSON error shape, so mirror it.
+async fn method_not_allowed_json() -> Response {
+    error(StatusCode::METHOD_NOT_ALLOWED, "method not allowed")
 }
 
 #[derive(Deserialize)]
@@ -1735,7 +1747,6 @@ pub fn router_with_state_dir(
     Router::new()
         .route("/", get(root_status))
         .route("/echo", get(|| async { "fetchd-experimental" }))
-        .route("/torrents", post(torrents))
         .route("/settings", post(settings))
         .route("/cache", post(cache))
         .route("/viewed", post(viewed))
@@ -1749,8 +1760,20 @@ pub fn router_with_state_dir(
         )
         .route("/play/{hash}/{id}", get(play))
         .route("/download/{size}", get(download))
-        .route("/stream", get(stream))
-        .route("/stream/{*fname}", get(stream))
+        // TorrServer registers /stream and /stream/*fname with both GET and
+        // HEAD; players probe range start with HEAD before GET. Keep HEAD so a
+        // probe never answers 405 while the stream itself works.
+        .route("/stream", get(stream).head(stream))
+        .route("/stream/{*fname}", get(stream).head(stream))
+        // TorrServer registers /torrents POST-only; answer GET with 405 JSON
+        // instead of axum's plain-text default so a probing client sees the
+        // same error shape as every other compat rejection.
+        .route(
+            "/torrents",
+            MethodRouter::new()
+                .post(torrents)
+                .fallback(method_not_allowed_json),
+        )
         .layer(middleware::from_fn_with_state(token_hash, guard))
         .layer(middleware::from_fn(access_log))
         .with_state(state)
@@ -4746,6 +4769,67 @@ mod lampa_compat_acceptance {
             StatusCode::NOT_IMPLEMENTED,
             "preload must stream like play, got {status}"
         );
+        Ok(())
+    }
+
+    #[tokio::test(flavor = "multi_thread", worker_threads = 4)]
+    async fn settings_set_and_def_are_accepted_like_torrserver() -> anyhow::Result<()> {
+        let client = tempfile::tempdir()?;
+        let core = Arc::new(TorrentCore::new(client.path().join("settings-core")).await?);
+        let app = Router::new()
+            .route("/settings", post(settings))
+            .with_state(state(core));
+        for action in ["set", "def"] {
+            let (status, _) = post_json(&app, "/settings", json!({"action": action})).await?;
+            assert_eq!(
+                status,
+                StatusCode::OK,
+                "action={action} must answer 200 like TorrServer, got {status}"
+            );
+        }
+        let (status, v) = post_json(&app, "/settings", json!({"action": "get"})).await?;
+        assert_eq!(status, StatusCode::OK);
+        assert!(v["CacheSize"].is_i64(), "get must still return settings");
+        let (status, _) = post_json(&app, "/settings", json!({"action": "bogus"})).await?;
+        assert_eq!(status, StatusCode::BAD_REQUEST, "unknown action stays 400");
+        Ok(())
+    }
+
+    #[tokio::test(flavor = "multi_thread", worker_threads = 4)]
+    async fn stream_head_is_accepted_and_torrents_get_is_json_405() -> anyhow::Result<()> {
+        let client = tempfile::tempdir()?;
+        let core = Arc::new(TorrentCore::new(client.path().join("head-core")).await?);
+        let hash: [u8; 32] = Sha256::digest(b"head-probe-token").into();
+        let bearer = "Bearer ".to_string() + "head-probe-token";
+        let app = router(core, hash);
+
+        let req = axum::http::Request::builder()
+            .method("HEAD")
+            .uri("/stream")
+            .header("authorization", bearer.clone())
+            .body(Body::empty())?;
+        let resp = app.clone().oneshot(req).await?;
+        assert_ne!(
+            resp.status(),
+            StatusCode::METHOD_NOT_ALLOWED,
+            "HEAD /stream must not answer 405 (players probe with HEAD)"
+        );
+
+        let req = axum::http::Request::builder()
+            .method("GET")
+            .uri("/torrents")
+            .header("authorization", bearer)
+            .body(Body::empty())?;
+        let resp = app.oneshot(req).await?;
+        assert_eq!(
+            resp.status(),
+            StatusCode::METHOD_NOT_ALLOWED,
+            "GET /torrents must stay 405"
+        );
+        let raw = to_bytes(resp.into_body(), usize::MAX).await?;
+        let v: Value = serde_json::from_slice(&raw)
+            .map_err(|e| anyhow::anyhow!("405 body must be JSON: {e}: {raw:?}"))?;
+        assert!(v["error"].is_string());
         Ok(())
     }
 }
