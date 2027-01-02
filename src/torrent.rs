@@ -8,11 +8,14 @@ use std::{
 };
 
 /// TorrServer-style stream window (owner 2027-01-02): multi-file torrents
-/// added for playback download only the pieces around the active reader,
-/// never the whole pack in the background. `FETCHD_STREAM_WINDOW=0`
-/// restores the legacy full background download.
+/// added for playback download only the pieces around the active reader.
+/// OPT-IN only (FETCHD_STREAM_WINDOW=1): on the live S03 swarm a window-only
+/// torrent stalled cold-offset reads for 60+ s (connected peers did not hold
+/// the window pieces, and nothing else was downloaded to warm the pool),
+/// while the legacy full background download kept playback fed. Kept behind
+/// the flag until the window logic is reworked (larger window + warm pool).
 fn stream_window_enabled() -> bool {
-    std::env::var("FETCHD_STREAM_WINDOW").ok().as_deref() != Some("0")
+    std::env::var("FETCHD_STREAM_WINDOW").ok().as_deref() == Some("1")
 }
 
 /// Public trackers announced for EVERY torrent, mirroring TorrServer's
@@ -399,6 +402,10 @@ mod tests {
         use std::io::Write;
         use tokio::io::AsyncReadExt;
 
+        // The stream window is opt-in (FETCHD_STREAM_WINDOW=1) since the
+        // 2027-01-02 rollback: enable it explicitly for this test only.
+        unsafe { std::env::set_var("FETCHD_STREAM_WINDOW", "1") };
+
         let piece = 16384usize;
         let f1: Vec<u8> = (0..4096u32)
             .flat_map(|i| Sha256::digest(i.to_le_bytes()))
@@ -530,6 +537,7 @@ mod tests {
         }
         anyhow::ensure!(progressed, "window never downloaded");
         server.stop().await;
+        unsafe { std::env::remove_var("FETCHD_STREAM_WINDOW") };
         Ok(())
     }
 }
