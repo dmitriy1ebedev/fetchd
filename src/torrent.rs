@@ -467,7 +467,6 @@ mod tests {
         let limits = librqbit::limits::LimitsConfig {
             download_bps: dl_bps_from_env(),
             upload_bps: ul_bps_from_env(),
-            ..Default::default()
         };
         assert_eq!(limits.download_bps, std::num::NonZeroU32::new(1024));
         assert_eq!(limits.upload_bps, std::num::NonZeroU32::new(2048));
