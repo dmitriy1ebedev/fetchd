@@ -82,6 +82,11 @@ where
     pub peer_avg_time: Option<Duration>,
     /// Priority pieces to check first (e.g., for streaming).
     pub priority_pieces: I,
+    /// Inclusive piece-index band around active reader positions. Background
+    /// peers prefer queued pieces inside this band so bulk traffic converges
+    /// on what the player needs next (TorrServer-style priority ladder).
+    /// `None` when no stream is active.
+    pub band: Option<(ValidPieceIndex, ValidPieceIndex)>,
     /// File download priority ordering.
     pub file_priorities: &'a FilePriorities,
     /// File metadata for iterating pieces.
@@ -189,6 +194,20 @@ impl PieceTracker {
             .chunks
             .iter_queued_pieces(req.file_priorities, req.file_infos)
             .collect();
+
+        // Band pass: while a reader is active, prefer queued pieces near the
+        // playback position (TorrServer ladder: pieces outside the reader
+        // windows are lowest priority). Without this, background traffic runs
+        // to the far end of the file and the reader starves (owner bug
+        // 2027-01-02: 7-17 s/MiB stream reads on a cold multi-file pack).
+        if let Some((band_start, band_end)) = req.band {
+            let (lo, hi) = (band_start.get(), band_end.get());
+            for piece in &queued {
+                if piece.get() >= lo && piece.get() <= hi && (req.peer_has_piece)(*piece) {
+                    return self.reserve_piece(*piece, req.peer);
+                }
+            }
+        }
 
         for piece in queued {
             if (req.peer_has_piece)(piece) {
@@ -565,6 +584,7 @@ mod tests {
             peer: peer(1),
             peer_avg_time: None,
             priority_pieces: std::iter::empty(),
+            band: None,
             file_priorities: &file_priorities,
             file_infos: &file_infos,
             peer_has_piece: |_| true, // Peer has all pieces
@@ -577,6 +597,42 @@ mod tests {
                 assert_eq!(piece.get(), 0);
                 assert!(tracker.is_inflight(piece));
                 assert_eq!(tracker.inflight_count(), 1);
+            }
+            _ => panic!("Expected Reserved, got {:?}", result),
+        }
+    }
+
+    /// Owner bug 2027-01-02: while a reader is active, background peers must
+    /// prefer queued pieces inside the stream band (near the playback
+    /// position) over pieces at the far end of the file — the TorrServer
+    /// priority ladder. Without the band pass, natural queue order serves the
+    /// far piece first and the reader starves.
+    #[test]
+    fn background_prefers_band_pieces_near_reader() {
+        let chunks = make_test_chunk_tracker(20);
+        let mut tracker = PieceTracker::new(chunks);
+
+        let file_infos = make_test_file_infos(20);
+        let file_priorities = make_default_file_priorities(&file_infos);
+        let lengths = Lengths::new(16384u64 * 20, 16384).unwrap();
+        let band_start = lengths.validate_piece_index(10).unwrap();
+        let band_end = lengths.validate_piece_index(15).unwrap();
+
+        // Peer has piece 0 (start of file) and piece 12 (inside the band).
+        let result = tracker.acquire_piece(AcquireRequest {
+            peer: peer(1),
+            peer_avg_time: None,
+            priority_pieces: std::iter::empty(),
+            band: Some((band_start, band_end)),
+            file_priorities: &file_priorities,
+            file_infos: &file_infos,
+            peer_has_piece: |p| p.get() == 0 || p.get() == 12,
+            can_steal: |_| true,
+        });
+
+        match result {
+            AcquireResult::Reserved(piece) => {
+                assert_eq!(piece.get(), 12, "band piece must win over the far piece 0");
             }
             _ => panic!("Expected Reserved, got {:?}", result),
         }
@@ -598,6 +654,7 @@ mod tests {
             peer: peer(1),
             peer_avg_time: None,
             priority_pieces: std::iter::empty(),
+            band: None,
             file_priorities: &file_priorities,
             file_infos: &file_infos,
             peer_has_piece: |p| p.get() >= 2,
@@ -626,6 +683,7 @@ mod tests {
             peer: peer(1),
             peer_avg_time: None,
             priority_pieces: std::iter::empty(),
+            band: None,
             file_priorities: &file_priorities,
             file_infos: &file_infos,
             peer_has_piece: |_| true,
@@ -659,6 +717,7 @@ mod tests {
             peer: peer(1),
             peer_avg_time: None,
             priority_pieces: std::iter::empty(),
+            band: None,
             file_priorities: &file_priorities,
             file_infos: &file_infos,
             peer_has_piece: |_| true,
@@ -687,6 +746,7 @@ mod tests {
             peer: peer(2),
             peer_avg_time: None,
             priority_pieces: std::iter::empty(),
+            band: None,
             file_priorities: &file_priorities,
             file_infos: &file_infos,
             peer_has_piece: |p| p == piece, // Only has the failed piece
@@ -719,6 +779,7 @@ mod tests {
                 peer: peer_a,
                 peer_avg_time: None,
                 priority_pieces: std::iter::empty(),
+                band: None,
                 file_priorities: &file_priorities,
                 file_infos: &file_infos,
                 peer_has_piece: |_| true,
@@ -732,6 +793,7 @@ mod tests {
             peer: peer_a,
             peer_avg_time: None,
             priority_pieces: std::iter::empty(),
+            band: None,
             file_priorities: &file_priorities,
             file_infos: &file_infos,
             peer_has_piece: |_| true,
@@ -758,6 +820,7 @@ mod tests {
             peer: peer_a,
             peer_avg_time: None,
             priority_pieces: std::iter::empty(),
+            band: None,
             file_priorities: &file_priorities,
             file_infos: &file_infos,
             peer_has_piece: |_| true,
@@ -770,6 +833,7 @@ mod tests {
             peer: peer_a,
             peer_avg_time: None,
             priority_pieces: std::iter::empty(),
+            band: None,
             file_priorities: &file_priorities,
             file_infos: &file_infos,
             peer_has_piece: |_| true,
@@ -784,6 +848,7 @@ mod tests {
             peer: peer_b,
             peer_avg_time: None,
             priority_pieces: std::iter::empty(),
+            band: None,
             file_priorities: &file_priorities,
             file_infos: &file_infos,
             peer_has_piece: |_| true,
@@ -823,6 +888,7 @@ mod tests {
             peer: owner,
             peer_avg_time: None,
             priority_pieces: std::iter::empty(),
+            band: None,
             file_priorities: &file_priorities,
             file_infos: &file_infos,
             peer_has_piece: |_| true,
@@ -848,6 +914,7 @@ mod tests {
                 peer: c,
                 peer_avg_time: None,
                 priority_pieces: std::iter::once(obsolete),
+                band: None,
                 file_priorities: &file_priorities,
                 file_infos: &file_infos,
                 peer_has_piece: |p| p == obsolete,
@@ -872,6 +939,7 @@ mod tests {
             peer: owner,
             peer_avg_time: None,
             priority_pieces: std::iter::empty(),
+            band: None,
             file_priorities: &priorities,
             file_infos: &files,
             peer_has_piece: |_| true,
@@ -887,6 +955,7 @@ mod tests {
                 peer: owner,
                 peer_avg_time: None,
                 priority_pieces: std::iter::once(first),
+                band: None,
                 file_priorities: &priorities,
                 file_infos: &files,
                 peer_has_piece: |p| p == first,
@@ -915,6 +984,7 @@ mod tests {
             peer: a,
             peer_avg_time: None,
             priority_pieces: std::iter::empty(),
+            band: None,
             file_priorities: &priorities,
             file_infos: &files,
             peer_has_piece: |_| true,
@@ -932,6 +1002,7 @@ mod tests {
             peer: b,
             peer_avg_time: Some(Duration::ZERO),
             priority_pieces: std::iter::empty(),
+            band: None,
             file_priorities: &priorities,
             file_infos: &files,
             peer_has_piece: |p| p == piece,
@@ -970,6 +1041,7 @@ mod tests {
             peer: peer(1),
             peer_avg_time: None,
             priority_pieces: std::iter::empty(),
+            band: None,
             file_priorities: &file_priorities,
             file_infos: &file_infos,
             peer_has_piece: |_| true,
@@ -979,6 +1051,7 @@ mod tests {
             peer: peer(1),
             peer_avg_time: None,
             priority_pieces: std::iter::empty(),
+            band: None,
             file_priorities: &file_priorities,
             file_infos: &file_infos,
             peer_has_piece: |_| true,
@@ -996,6 +1069,7 @@ mod tests {
             peer: peer(2),
             peer_avg_time: None,
             priority_pieces: std::iter::empty(),
+            band: None,
             file_priorities: &file_priorities,
             file_infos: &file_infos,
             peer_has_piece: |_| true,
@@ -1034,6 +1108,7 @@ mod tests {
             peer: peer(1),
             peer_avg_time: None,
             priority_pieces: priority.into_iter(),
+            band: None,
             file_priorities: &file_priorities,
             file_infos: &file_infos,
             peer_has_piece: |_| true,
@@ -1060,6 +1135,7 @@ mod tests {
             peer: peer(1),
             peer_avg_time: None,
             priority_pieces: std::iter::empty(),
+            band: None,
             file_priorities: &file_priorities,
             file_infos: &file_infos,
             peer_has_piece: |_| false, // Peer has nothing
@@ -1108,6 +1184,7 @@ mod tests {
             peer: peer_a,
             peer_avg_time: None,
             priority_pieces: std::iter::empty(),
+            band: None,
             file_priorities: &file_priorities,
             file_infos: &file_infos,
             peer_has_piece: |_| true,
@@ -1124,6 +1201,7 @@ mod tests {
             peer: peer_a,
             peer_avg_time: None,
             priority_pieces: std::iter::empty(),
+            band: None,
             file_priorities: &file_priorities,
             file_infos: &file_infos,
             peer_has_piece: |_| true,
@@ -1146,6 +1224,7 @@ mod tests {
             peer: peer_b,
             peer_avg_time: Some(Duration::from_millis(1)),
             priority_pieces: std::iter::empty(),
+            band: None,
             file_priorities: &file_priorities,
             file_infos: &file_infos,
             peer_has_piece: |p| p.get() == 4, // Peer B only has piece 4
@@ -1184,6 +1263,7 @@ mod tests {
             peer,
             peer_avg_time: None,
             priority_pieces: priority.iter().map(|i| urgent_index(*i)),
+            band: None,
             file_priorities: &file_priorities,
             file_infos,
             peer_has_piece: |_| true,

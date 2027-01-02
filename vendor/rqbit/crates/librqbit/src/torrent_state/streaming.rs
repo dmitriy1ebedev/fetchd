@@ -115,6 +115,41 @@ impl TorrentStreams {
         }
     }
 
+    /// Inclusive piece-index band covering all active reader windows,
+    /// extended forward so background traffic converges on what the player
+    /// will need next (TorrServer-style priority ladder: cache.go
+    /// setLoadPriority/clearPriority). `None` when no stream is active.
+    pub(crate) fn stream_band(
+        &self,
+        lengths: &Lengths,
+    ) -> Option<(ValidPieceIndex, ValidPieceIndex)> {
+        // Forward extent per stream: the read-ahead window times this factor,
+        // so the background fills the ground the reader is about to cover.
+        const FORWARD_EXTENT: u64 = 8;
+        let dpl = u64::from(lengths.default_piece_length());
+        let mut min_start: Option<u32> = None;
+        let mut max_end: Option<u32> = None;
+        for s in self.streams.iter() {
+            let pieces: Vec<_> = s.queue(lengths).collect();
+            let (Some(first), Some(last)) = (pieces.first(), pieces.last()) else {
+                continue;
+            };
+            min_start = Some(min_start.map_or(first.get(), |m| m.min(first.get())));
+            let start_byte = s.file_abs_offset + s.position;
+            let extent = s.read_ahead_bytes.saturating_mul(FORWARD_EXTENT);
+            let end_byte = start_byte
+                .saturating_add(extent)
+                .min(s.file_abs_offset + s.file_len);
+            let end_piece: u32 = u32::try_from(end_byte / dpl).unwrap_or(u32::MAX);
+            let end_piece = end_piece.max(last.get());
+            max_end = Some(max_end.map_or(end_piece, |m| m.max(end_piece)));
+        }
+        let (min_start, max_end) = (min_start?, max_end?);
+        let start = lengths.validate_piece_index(min_start)?;
+        let end = lengths.validate_piece_index(max_end)?;
+        Some((start, end))
+    }
+
     // Interleave 1st, 2nd etc pieces from each active stream in turn until they get 1/10th of the file .
     pub(crate) fn iter_next_pieces<'a>(
         &'a self,
@@ -453,7 +488,12 @@ impl ManagedTorrent {
             },
         );
 
-        debug!(stream_id = s.stream_id, file_id, position = start_position, "started stream at position");
+        debug!(
+            stream_id = s.stream_id,
+            file_id,
+            position = start_position,
+            "started stream at position"
+        );
 
         streams.demand_changed.notify_waiters();
         Ok(s)
@@ -550,7 +590,10 @@ mod stall_wake_tests {
         // Second call inside the throttle window must not wake anyone.
         ts.notify_stall();
         let res = tokio::time::timeout(std::time::Duration::from_millis(200), &mut notified).await;
-        assert!(res.is_err(), "stall notify must be throttled inside the window");
+        assert!(
+            res.is_err(),
+            "stall notify must be throttled inside the window"
+        );
 
         // After the window expires, notify works again.
         ts.last_stall_wake_ms
